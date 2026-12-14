@@ -2,9 +2,22 @@ import torch
 import torch_npu
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.tilelang import HAS_TILELANG
 
 _USE_NPU_TOP_K_TOP_P = get_current_hardware_profile().supports(HardwareCapability.NPU_TOP_K_TOP_P)
+_USE_TILELANG_TOP_K_TOP_P = HAS_TILELANG and get_current_hardware_profile().supports(
+    HardwareCapability.TILELANG_TOP_K_TOP_P
+)
+
+
+def _apply_top_k_top_p_tilelang(
+    logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
+) -> torch.Tensor | None:
+    from vllm_ascend.ops.tilelang.top_k_top_p_sampler import try_apply_top_k_top_p
+
+    return try_apply_top_k_top_p(logits, k, p)
 
 
 def _apply_top_k_top_p_npu(  # type: ignore[misc]
@@ -78,6 +91,10 @@ def apply_top_k_top_p(
         masked = torch.isneginf(out)
         out = torch.where(masked, mask_value, out)
         return torch.where(input_neginf & ~masked, float("-inf"), out)
+    if _USE_TILELANG_TOP_K_TOP_P and get_ascend_config().enable_tilelang_top_k_top_p:
+        filtered = _apply_top_k_top_p_tilelang(logits, k, p)
+        if filtered is not None:
+            return filtered
     if _USE_NPU_TOP_K_TOP_P:
         return _apply_top_k_top_p_npu(logits, k, p, has_topp_only_rows=has_topp_only_rows)
     return _apply_top_k_top_p_pytorch(logits, k, p, has_topp_only_rows=has_topp_only_rows)

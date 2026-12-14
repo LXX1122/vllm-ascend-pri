@@ -216,6 +216,8 @@ class HardwareCapability(Enum):
     STANDARD_MAMBA_PATCH = auto()
     # Reserved contract for the A5 SwiGLU OAI MX-quant path; it currently has no consumer.
     SWIGLU_OAI_MX_QUANT = auto()
+    # Run the sampling top-k/top-p filter as a TileLang kernel.
+    TILELANG_TOP_K_TOP_P = auto()
     # Use the Triton batch-memcpy kernel for Mamba state copies.
     TRITON_BATCH_MEMCPY = auto()
     # Native TurboQuant 4-bit non-causal MLA cache and SFA kernels.
@@ -602,6 +604,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.TRITON_BATCH_MEMCPY,
                     HardwareCapability.UNRESTRICTED_MLAPO,
                     HardwareCapability.NPU_TOP_K_TOP_P,
+                    HardwareCapability.TILELANG_TOP_K_TOP_P,
                 }
             ),
         ),
