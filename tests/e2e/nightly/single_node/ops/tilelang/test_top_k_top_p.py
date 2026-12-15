@@ -187,3 +187,42 @@ def test_top_k_nonpositive_disables_top_k_filter():
     actual = try_apply_top_k_top_p(logits, k, None)
     assert actual is not None
     torch.testing.assert_close(actual.cpu(), logits.cpu(), rtol=0, atol=0)
+
+
+def test_top_p_orders_raw_logits_before_breaking_ties():
+    """Distinct FP32 logits can become equal when the row maximum is subtracted."""
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    configure_top_k_top_p(device, 64, None)
+    logits = torch.full((3, 64), float("-inf"), dtype=torch.float32)
+    high = 1.0 + torch.finfo(torch.float32).eps
+    logits[:, :3] = torch.tensor([[10.0, high, 1.0], [10.0, 1.0, high], [10.0, 1.0, 1.0]])
+    shifted = logits[:, 1:3] - logits[:, :1]
+    assert torch.equal(shifted[:, 0], shifted[:, 1])
+
+    # The maximum alone has probability ~0.999753. One more token crosses p.
+    logits = logits.to(device)
+    p = torch.full((3,), 0.9998, dtype=torch.float32, device=device)
+    reference = _cann_baseline(logits, None, p)
+    actual = try_apply_top_k_top_p(logits, None, p)
+    assert actual is not None
+    torch.testing.assert_close(actual.cpu(), reference.cpu(), rtol=0, atol=0)
+    # Higher token IDs win only when the original logits are identical.
+    assert torch.isfinite(actual.cpu()).nonzero().tolist() == [[0, 0], [0, 1], [1, 0], [1, 2], [2, 0], [2, 2]]
+
+
+def test_top_k_search_keeps_ties_before_top_p():
+    """An exact survivor count can stop top-k, but a tied maximum can still need top-p."""
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    configure_top_k_top_p(device, 64, None)
+    logits = torch.full((4, 64), float("-inf"), dtype=torch.float32)
+    logits[:, :4] = torch.tensor([[-1, -1, -1, -2], [6, 5, 5, 4], [4, 3, 2, 1], [3, 2, -1, -2]], dtype=torch.float32)
+    logits = logits.to(device)
+    k = torch.tensor([1, 2, 2, 2], dtype=torch.int32, device=device)
+    p = torch.tensor([0.5, 0.95, 0.7, 0.95], device=device)
+    for prob in (None, p):
+        expected = _cann_baseline(logits, k, prob)
+        actual = try_apply_top_k_top_p(logits, k, prob)
+        assert actual is not None
+        torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
