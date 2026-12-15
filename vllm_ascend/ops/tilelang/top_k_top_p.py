@@ -148,10 +148,12 @@ def top_k_top_p_tl(
             full = T.simd.pset(FP32_BITS)
             one = T.simd.pset(FP32_BITS, "PAT_VL1")
             for j in T.unroll(3, explicit=True):
+                raw = T.simd.alloc_var(T.int32)
                 raw = T.simd.vld(raw_quartiles[j], "BRC_B32")
                 if negative_region:
                     # key = INF_BITS - abs(logit_bits), ordered like negative logits.
                     raw = T.simd.vsub(T.simd.vdup(POSITIVE_INFINITY_BITS, T.int32, full), raw, full)
+                values = T.simd.alloc_var(T.float32)
                 values = T.reinterpret("float32x64", raw)
                 if negative_region:
                     values = T.simd.vmuls(values, -1.0, full)
@@ -234,6 +236,7 @@ def top_k_top_p_tl(
                 zero_i32 = T.simd.vdup(0, T.int32, full)
                 one_i32 = T.simd.vdup(1, T.int32, full)
                 boundary_vec = T.simd.vdup(boundary, T.float32, full)
+                count_vec = T.simd.alloc_var(T.int32)
                 count_vec = zero_i32
                 for vector in T.serial(length // VL):
                     base = vector * VL
@@ -268,6 +271,7 @@ def top_k_top_p_tl(
                 weights = T.simd.vld(work_ub[base])
                 above = T.simd.vcmp(weights, boundary_vec, full, "gt")
                 equal = T.simd.vcmp(weights, boundary_vec, full, "eq")
+                keep = T.simd.alloc_var(T.bool)
                 if chunk_state == 1:
                     keep = T.simd.vcmp(weights, boundary_vec, full, "ge")
                 elif chunk_state == 2:
@@ -327,8 +331,8 @@ def top_k_top_p_tl(
                 requested_top_p = top_p[row]
             if has_top_k:
                 requested_top_k = top_k[row]
-            # PyTorch still masks zero-probability entries when p == 1.
-            top_p_active = has_top_p and requested_top_p <= 1.0
+            # p >= 1.0 disables top-p: the target equals the full mass, which the search cannot represent after exp underflow.
+            top_p_active = has_top_p and requested_top_p < 1.0
             top_k_active = has_top_k and 0 <= requested_top_k < vocab_size
             filter_active = top_p_active or top_k_active
 
@@ -352,7 +356,9 @@ def top_k_top_p_tl(
                     full = T.simd.pset(FP32_BITS)
                     one = T.simd.pset(FP32_BITS, "PAT_VL1")
                     previous_max = T.simd.vld(stats_ub[0], "BRC_B32")
+                    chunk_max = T.simd.alloc_var(T.float32)
                     chunk_max = T.simd.vdup(neg_inf, T.float32, full)
+                    non_negative_count = T.simd.alloc_var(T.float32)
                     non_negative_count = T.simd.vdup(0.0, T.float32, full)
                     one_count = T.simd.vdup(1.0, T.float32, full)
                     for vector in T.serial(length // VL):
@@ -493,13 +499,16 @@ def top_k_top_p_tl(
                             max_value = T.simd.vld(stats_ub[0], "BRC_B32")
                             threshold = T.simd.vld(top_k_thresholds_ub[0], "BRC_B32")
                             zero = T.simd.vdup(0.0, T.float32, full)
+                            mass = T.simd.alloc_var(T.float32)
                             mass = T.simd.vdup(0.0, T.float32, full)
                             for vector in T.serial(length // VL):
                                 values = T.simd.vld(work_ub[vector * VL])
+                                eligible = T.simd.alloc_var(T.bool)
                                 eligible = T.simd.vcmp(values, threshold, full, "ge")
-                                finite = T.simd.vcmp(values, neg_inf, full, "ne")
+                                finite = T.simd.vcmps(values, neg_inf, full, "ne")
                                 eligible = T.simd.vand(eligible, finite, full)
                                 shifted = T.simd.vsub(values, max_value, full)
+                                weights = T.simd.alloc_var(T.float32)
                                 weights = T.simd.vexp(shifted, eligible)
                                 weights = T.simd.vsel(weights, zero, eligible)
                                 T.simd.vsts(work_ub[vector * VL], weights, full)
@@ -623,13 +632,14 @@ def top_k_top_p_tl(
                             ) - T.reinterpret("int32", bounds_ub[0]) > 1
                     counts_ub[1] = 0
                     if not partition_done and bounds_ub[0] > 0.0:
-                        counts_ub[1] = T.max(
-                            0,
-                            T.cast(
-                                T.ceil((masses_ub[1] - masses_ub[6]) / bounds_ub[0]),
-                                T.int32,
-                            ),
-                        )
+                        with T.SimtVF(threads=1):
+                            counts_ub[1] = T.max(
+                                0,
+                                T.cast(
+                                    T.ceil((masses_ub[1] - masses_ub[6]) / bounds_ub[0]),
+                                    T.int32,
+                                ),
+                            )
 
                     for chunk in T.serial(N_CHUNKS):
                         build_top_p_mask(
@@ -660,6 +670,7 @@ def top_k_top_p_tl(
                         threshold = T.simd.vld(top_k_thresholds_ub[0], "BRC_B32")
                         for vector in T.serial(length // VL):
                             values = T.simd.vld(work_ub[vector * VL])
+                            keep = T.simd.alloc_var(T.bool)
                             if top_p_active:
                                 keep = T.simd.pld(
                                     mask_ub[(chunk_base // VL + vector) * MASK_WORDS_PER_VECTOR],

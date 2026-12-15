@@ -44,8 +44,8 @@ class TopKTopPKernel(AscendTileLangJitKernel[TopKTopPCompileKey]):
         dtype = getattr(torch, key.logits_dtype)
         return {
             "logits": make_tilelang_warmup_tensor(dtype, 1, key.vocab_size),
-            "top_p": make_tilelang_warmup_tensor(torch.float32, 1),
-            "top_k": make_tilelang_warmup_tensor(torch.int32, 1),
+            "top_p": make_tilelang_warmup_tensor(torch.float32, 1) if key.has_top_p else None,
+            "top_k": make_tilelang_warmup_tensor(torch.int32, 1) if key.has_top_k else None,
             "output": make_tilelang_warmup_tensor(torch.float32, 1, key.vocab_size),
         }
 
@@ -57,10 +57,11 @@ class TopKTopPKernel(AscendTileLangJitKernel[TopKTopPCompileKey]):
             top_p is not None,
             top_k is not None,
         )
+        rows = logits.shape[0]
         return (key,), (
             logits,
-            top_p if top_p is not None else self.disabled_top_p,
-            top_k if top_k is not None else self.disabled_top_k,
+            top_p if top_p is not None else self.disabled_top_p.repeat(rows),
+            top_k if top_k is not None else self.disabled_top_k.repeat(rows),
             output,
         )
 
