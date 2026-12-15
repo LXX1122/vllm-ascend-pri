@@ -95,23 +95,19 @@ def top_k_top_p_tl(
     k_stride = T.dynamic("k_stride") if has_top_k else 1
     output_stride = T.dynamic("output_stride")
 
-    num_cores = tile_kernels.get_num_vec_cores()
     VL = VECTOR_WIDTH
     BD = min(DEFAULT_CHUNK_ELEMENTS, max(VL, tilelang.next_power_of_2(vocab_size)))
     assert BD <= MAX_PREFIX_COUNT
     N_CHUNKS = T.ceildiv(vocab_size, BD)
     MASK_WORDS = vocab_size // VL * MASK_WORDS_PER_VECTOR
     fixed_ub_bytes = (
-        MASK_WORDS * FP32_BYTES
-        + SCALAR_STATE_BUFFERS * SCALAR_BUFFER_ELEMENTS * FP32_BYTES
-        + BD * BF16_BYTES
+        MASK_WORDS * FP32_BYTES + SCALAR_STATE_BUFFERS * SCALAR_BUFFER_ELEMENTS * FP32_BYTES + BD * BF16_BYTES
     )
     UB_BYTES = tile_kernels.get_max_ub_per_vector_core(use_simt=True)
     stage_bytes = BD * (FP32_BYTES + (BF16_BYTES if logits_dtype == "bfloat16" else 0))
     NUM_STAGES = min(MAX_PIPELINE_STAGES, (UB_BYTES - fixed_ub_bytes) // stage_bytes)
     assert NUM_STAGES >= 1, (
-        f"top_k_top_p with {vocab_size=} needs {fixed_ub_bytes + stage_bytes} bytes of UB for one stage, "
-        f"got {UB_BYTES}"
+        f"top_k_top_p with {vocab_size=} needs {fixed_ub_bytes + stage_bytes} bytes of UB for one stage, got {UB_BYTES}"
     )
 
     @T.macro
@@ -279,7 +275,7 @@ def top_k_top_p_tl(
                         "int32x64",
                         T.simd.vld(count_prefix_ub[base], "UNPK_B16"),
                     )
-                    keep = T.simd.vor(
+                    keep = T.simd.vor(  # codespell:ignore vor
                         above,
                         T.simd.vand(equal, T.simd.vcmp(rank, quota_vec, full, "le"), full),
                         full,
@@ -331,7 +327,7 @@ def top_k_top_p_tl(
                 requested_top_p = top_p[row]
             if has_top_k:
                 requested_top_k = top_k[row]
-            # p >= 1.0 disables top-p: the target equals the full mass, which the search cannot represent after exp underflow.
+            # Disable top-p at p >= 1 to retain tokens whose exp weights underflow to zero.
             top_p_active = has_top_p and requested_top_p < 1.0
             top_k_active = has_top_k and 0 <= requested_top_k < vocab_size
             filter_active = top_p_active or top_k_active
@@ -394,9 +390,7 @@ def top_k_top_p_tl(
                     negative_region = counts_ub[1] < row_k
                     counts_ub[0] = row_k
                     top_k_bounds_ub[0] = 0
-                    top_k_bounds_ub[1] = (
-                        POSITIVE_INFINITY_BITS if negative_region else POSITIVE_INFINITY_BITS + 1
-                    )
+                    top_k_bounds_ub[1] = POSITIVE_INFINITY_BITS if negative_region else POSITIVE_INFINITY_BITS + 1
                     counts_ub[2] = vocab_size if negative_region else counts_ub[1]
                     counts_ub[6] = counts_ub[1] if negative_region else 0
                     search_active = T.alloc_var(T.bool, True)
@@ -622,14 +616,11 @@ def top_k_top_p_tl(
                             # Removing any item from GE(lo) would drop below the
                             # target, so the whole partition can be kept directly.
                             mass_excess = masses_ub[2] - masses_ub[1]
-                            partition_done = (
-                                bounds_ub[0] > 0.0
-                                and mass_excess >= 0.0
-                                and mass_excess < bounds_ub[0]
+                            partition_done = bounds_ub[0] > 0.0 and mass_excess >= 0.0 and mass_excess < bounds_ub[0]
+                            search_active = (
+                                not partition_done
+                                and T.reinterpret("int32", bounds_ub[1]) - T.reinterpret("int32", bounds_ub[0]) > 1
                             )
-                            search_active = not partition_done and T.reinterpret(
-                                "int32", bounds_ub[1]
-                            ) - T.reinterpret("int32", bounds_ub[0]) > 1
                     counts_ub[1] = 0
                     if not partition_done and bounds_ub[0] > 0.0:
                         with T.SimtVF(threads=1):

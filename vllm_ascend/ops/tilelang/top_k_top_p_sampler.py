@@ -7,7 +7,6 @@ from itertools import product
 
 import torch
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
-from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launcher, make_tilelang_warmup_tensor
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.tilelang import HAS_TILELANG
@@ -40,25 +39,31 @@ class TopKTopPKernel(AscendTileLangJitKernel[TopKTopPCompileKey]):
     def get_warmup_keys(self, keys):
         return keys
 
-    def warmup_inputs(self, key: TopKTopPCompileKey):
-        dtype = getattr(torch, key.logits_dtype)
-        return {
-            "logits": make_tilelang_warmup_tensor(dtype, 1, key.vocab_size),
-            "top_p": make_tilelang_warmup_tensor(torch.float32, 1) if key.has_top_p else None,
-            "top_k": make_tilelang_warmup_tensor(torch.int32, 1) if key.has_top_k else None,
-            "output": make_tilelang_warmup_tensor(torch.float32, 1, key.vocab_size),
-        }
+    def warmup_inputs(self, compile_key: TopKTopPCompileKey):
+        # The lazy TileLang factory specializes solely on the compile key.
+        return {}
 
-    @kernel_launcher
+    def compile(self, compile_key: TopKTopPCompileKey) -> None:
+        if compile_key in self._compiled_cache:
+            return
+        with torch.npu.device(self.device):
+            self._check_device()
+            if torch.npu.is_current_stream_capturing():
+                raise RuntimeError("TileLang specialization was not warmed before ACL Graph capture.")
+            # Calling the factory already returns a launchable JITKernel.
+            self._compiled_cache[compile_key] = self.kernel(compile_key)
+
     def __call__(self, logits, top_p, top_k, output):
+        self._check_device()
         key = TopKTopPCompileKey(
             logits.shape[1],
             _SUPPORTED_DTYPES[logits.dtype],
             top_p is not None,
             top_k is not None,
         )
+        executor = self._get_or_compile(key)
         rows = logits.shape[0]
-        return (key,), (
+        executor(
             logits,
             top_p if top_p is not None else self.disabled_top_p.repeat(rows),
             top_k if top_k is not None else self.disabled_top_k.repeat(rows),
@@ -142,6 +147,8 @@ def try_apply_top_k_top_p(
     owner = _OWNERS.get(logits.device.index)
     if owner is None:
         return None
+    if top_k is None and top_p is None:
+        return logits.float()
     output = torch.empty(logits.shape, dtype=torch.float32, device=logits.device)
     owner.kernel(logits, top_p, top_k, output)
     return output

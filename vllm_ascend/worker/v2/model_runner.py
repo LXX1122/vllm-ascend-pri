@@ -449,11 +449,11 @@ class NPUModelRunner(GPUModelRunner):
         if get_ascend_config().enable_tilelang_top_k_top_p and self.is_last_pp_rank and not self.is_pooling_model:
             from vllm_ascend.ops.tilelang.top_k_top_p_sampler import configure_top_k_top_p
 
-            logits_processor = self.model.logits_processor
+            # MRv2 casts logits to FP32 before sampling, independently of the LM head dtype.
             configure_top_k_top_p(
                 self.device,
-                getattr(logits_processor, "org_vocab_size", logits_processor.vocab_size),
-                logits_processor.head_dtype or self.dtype,
+                self.vocab_size,
+                torch.float32,
                 getattr(self, "jit_warmup_registry", None),
             )
         if HAS_TILELANG:
