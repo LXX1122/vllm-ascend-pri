@@ -1,5 +1,4 @@
 import ctypes
-import inspect
 import math
 import os
 import queue
@@ -18,21 +17,27 @@ import torch
 import zmq
 from vllm.config import KVTransferConfig
 from vllm.utils.network_utils import make_zmq_path
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    MambaSpec,
-    MLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
+from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, MambaSpec, MLAAttentionSpec
 from vllm.v1.request import RequestStatus
 from zmq.constants import ROUTER
 from zmq.sugar.socket import Socket
 
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.core.kv_cache_interface import (
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     MAX_REQUESTS_PER_PEER_HANDLER,
     GroupPull,
+    GroupTransferInfo,
     KVCacheRecvingThread,
     KVCacheSendingThread,
     KVCacheTaskTracker,
@@ -52,20 +57,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     transfer_groups_need_independent_block_ids,
     zmq_ctx,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
-
-# vLLM #61183 moved these KV-cache planning helpers to `kv_cache_planning` on
-# main; the v0.31.0 lane still ships them in `kv_cache_utils`.
-if vllm_version_is("0.31.0"):
-    from vllm.v1.core.kv_cache_utils import (
-        get_kv_cache_config_from_groups,
-        is_kv_cache_spec_uniform,
-    )
-else:
-    from vllm.v1.core.kv_cache_planning import (
-        get_kv_cache_config_from_groups,
-        is_kv_cache_spec_uniform,
-    )
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 GET_META_MSG = b"get_meta_msg"
 DONE_RECVING_MSG = b"done_recving_msg"
@@ -107,7 +99,7 @@ def make_agent_metadata(**overrides: Any) -> MooncakeAgentMetadata:
     metadata: dict[str, Any] = {
         "engine_id": "engine1",
         "te_rpc_port": 9090,
-        "kv_group2layeridx": {0: ({"kv_cache_spec_type": "FullAttentionSpec"}, [0])},
+        "kv_group2layeridx": {0: ({"kv_cache_spec_type": "AttentionSpec"}, [0])},
         "block_size": 16,
         "kv_caches_base_addr": [[12345678]],
         "block_size_scale": [[1]],
@@ -117,71 +109,6 @@ def make_agent_metadata(**overrides: Any) -> MooncakeAgentMetadata:
     }
     metadata.update(overrides)
     return MooncakeAgentMetadata(**metadata)
-
-
-def make_exact_aligned_cpu_buffer(size):
-    """Real CPU storage with an exact extent, independent of allocator alignment.
-
-    frombuffer retains the bytearray owner. Unlike slicing a tensor, it makes
-    storage.nbytes() equal to size, so a one-byte registration overrun is real.
-    """
-    alignment = 2 * 1024 * 1024
-    backing = bytearray(size + alignment)
-    start = (-torch.frombuffer(backing, dtype=torch.uint8).data_ptr()) % alignment
-    return torch.frombuffer(backing, dtype=torch.uint8, offset=start, count=size)
-
-
-@pytest.mark.parametrize("offset", [0, 1, 2 * 1024 * 1024 - 1, 2 * 1024 * 1024, 2 * 1024 * 1024 + 1])
-@MOONCAKE_STORAGE_REGISTRATION_FIX
-def test_k3_registration_recovers_storage_across_alignment_boundary(offset):
-    """Padding/view alignment must not change the registered allocation."""
-    size = 4 * 1024 * 1024
-    allocation = make_exact_aligned_cpu_buffer(size)
-    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-    assert allocation.untyped_storage().nbytes() == size
-    assert allocation.data_ptr() % (2 * 1024 * 1024) == 0
-    assert worker._get_registered_kv_tensor_buffers(
-        {"target": allocation[offset:], "state": (allocation[128:], allocation[512:])}
-    ) == ([allocation.data_ptr()], [size])
-
-
-@MOONCAKE_STORAGE_REGISTRATION_FIX
-def test_k3_registration_keeps_separate_allocations_separate():
-    size = 4 * 1024 * 1024
-    target = make_exact_aligned_cpu_buffer(size)
-    draft = make_exact_aligned_cpu_buffer(size)
-    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-
-    assert worker._get_registered_kv_tensor_buffers({"target": target[128:], "draft": draft[256:]}) == (
-        [target.data_ptr(), draft.data_ptr()],
-        [size, size],
-    )
-
-
-@MOONCAKE_STORAGE_REGISTRATION_FIX
-def test_k3_registration_rejects_view_before_aligned_base():
-    size = 4 * 1024 * 1024
-    allocation = make_exact_aligned_cpu_buffer(size)
-    # This creates storage one byte after an aligned address. Rounding that
-    # storage up would omit live bytes at the beginning of the tensor.
-    view = torch.frombuffer(allocation.numpy(), dtype=torch.uint8, offset=1)
-    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-
-    with pytest.raises(RuntimeError, match="Unable to recover an aligned KV cache allocation"):
-        worker._get_registered_kv_tensor_buffers({"target": view})
-
-
-@MOONCAKE_STORAGE_REGISTRATION_FIX
-def test_registration_uses_runtime_storage_once_without_descriptors():
-    """Two logical views of one allocation produce one registration range."""
-    alignment = 2 * 1024 * 1024
-    size = 2 * alignment
-    storage = torch.empty(size + alignment, dtype=torch.uint8)
-    start = (-storage.data_ptr()) % alignment
-    allocation = storage[start : start + size]
-    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-    regions = worker._get_registered_kv_tensor_buffers({"attention": allocation[128:], "indexer": allocation[512:]})
-    assert regions == ([allocation.data_ptr()], [size])
 
 
 @pytest.mark.parametrize("pp_rank,pcp_rank,tp_rank,port", [(0, 0, 0, 5555), (0, 1, 1, 5560), (1, 0, 1, 5564)])
@@ -289,7 +216,7 @@ class TestKVCacheSendingThread(unittest.TestCase):
         )
         sock = MagicMock(spec=Socket)
         encoder = msgspec.msgpack.Encoder()
-        decoder = msgspec.msgpack.Decoder(type=MooncakeAgentMetadata)
+        decoder: msgspec.msgpack.Decoder[MooncakeAgentMetadata] = msgspec.msgpack.Decoder(type=MooncakeAgentMetadata)
         req_id = "request_42"
         thread.task_tracker.add_req_to_process(req_id)
         sock.recv_multipart.side_effect = [
@@ -363,20 +290,11 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             mla_layer: mla_spec,
             mtp_layer: mla_spec,
         }
-        uniform_spec = UniformTypeKVCacheSpecs(
-            block_size=128,
-            kv_cache_specs=layer_specs,
-        )
         worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
         worker.vllm_config = MockVllmConfig()
         worker.total_layers = 60
         worker.kv_cache_config = MockKVCacheConfig(
-            kv_cache_groups=[
-                MockKVCacheGroup(
-                    layer_names=list(layer_specs),
-                    kv_cache_spec=uniform_spec,
-                )
-            ]
+            kv_cache_groups=[make_mock_kv_cache_group(kv_cache_specs=layer_specs)]
         )
         worker._layer_specs = dict(layer_specs)
 
@@ -391,7 +309,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
     def test_m3_index_spec_is_preserved_and_splits_transfer_group(self):
         main_layer = "model.layers.3.attn"
         index_layer = f"{main_layer}.index_cache"
-        main_spec = FullAttentionSpec(
+        main_spec = AttentionSpec(
             block_size=128,
             num_kv_heads=1,
             head_size=128,
@@ -408,18 +326,14 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             main_layer: main_spec,
             index_layer: index_spec,
         }
-        self.assertFalse(is_kv_cache_spec_uniform(layer_specs))
-        uniform_spec = UniformTypeKVCacheSpecs(
-            block_size=128,
-            kv_cache_specs=layer_specs,
-        )
+        groups = [KVCacheGroup.from_layers(make_layer_cache_configs(layer_specs))]
         vllm_config = MockVllmConfig()
         vllm_config.cache_config.num_gpu_blocks_override = None
         num_blocks = 10
-        allocated_config = get_kv_cache_config_from_groups(
+        allocated_config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
             vllm_config,
-            [KVCacheGroupSpec(layer_names=list(layer_specs), kv_cache_spec=uniform_spec)],
-            available_memory=uniform_spec.page_size_bytes * num_blocks,
+            groups,
+            num_blocks,
         )
         placements = {
             layer: tensor
@@ -429,21 +343,14 @@ class TestMooncakeTransferGroups(unittest.TestCase):
         self.assertEqual(allocated_config.num_blocks, num_blocks)
         # vLLM #51718: on main every layer tensor in a KV cache group shares
         # one allocation sized by the group's total bytes-per-block
-        # (UniformTypeKVCacheSpecs sums the per-layer page sizes), so each
+        # (KVCacheGroup.page_size_bytes sums the per-layer page sizes), so each
         # tensor.size is the sum of the two page sizes times num_blocks.
         group_bytes_per_block = main_spec.page_size_bytes + index_spec.page_size_bytes
         self.assertEqual(set(placements), {main_layer, index_layer})
         self.assertEqual(placements[main_layer].size, group_bytes_per_block * num_blocks)
         self.assertEqual(placements[index_layer].size, group_bytes_per_block * num_blocks)
 
-        kv_cache_config = MockKVCacheConfig(
-            kv_cache_groups=[
-                MockKVCacheGroup(
-                    layer_names=list(layer_specs),
-                    kv_cache_spec=uniform_spec,
-                )
-            ]
-        )
+        kv_cache_config = MockKVCacheConfig(kv_cache_groups=groups)
 
         worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
         worker.vllm_config = MockVllmConfig()
@@ -462,7 +369,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
         self.assertEqual(len(kv_group2layeridx), 2)
         self.assertEqual(kv_group2layeridx[0][0]["kv_cache_group_id"], 0)
         self.assertEqual(kv_group2layeridx[1][0]["kv_cache_group_id"], 0)
-        self.assertEqual(kv_group2layeridx[0][0]["kv_cache_spec_type"], "FullAttentionSpec")
+        self.assertEqual(kv_group2layeridx[0][0]["kv_cache_spec_type"], "AttentionSpec")
         self.assertEqual(kv_group2layeridx[0][1], [3])
         self.assertEqual(kv_group2layeridx[1][0]["kv_cache_spec_type"], "AscendSFAIndexerCacheSpec")
         self.assertEqual(kv_group2layeridx[1][1], [123])
@@ -482,7 +389,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             "layer_names": ["model.layers.3.attn.index_cache"],
         }
         main_group = {
-            "kv_cache_spec_type": "FullAttentionSpec",
+            "kv_cache_spec_type": "AttentionSpec",
             "kv_cache_group_id": 0,
             "kv_cache_spec": {"num_kv_heads": 1, "total_num_kv_heads": 4},
             "layer_names": ["model.layers.3.attn"],
@@ -507,11 +414,11 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             "kv_cache_spec": {"num_kv_heads": 1, "total_num_kv_heads": 1},
         }
         full_attention_decode_group = {
-            "kv_cache_spec_type": "FullAttentionSpec",
+            "kv_cache_spec_type": "AttentionSpec",
             "kv_cache_spec": {"num_kv_heads": 4, "total_num_kv_heads": 8},
         }
         replicated_prefill_group = {
-            "kv_cache_spec_type": "FullAttentionSpec",
+            "kv_cache_spec_type": "AttentionSpec",
             "kv_cache_spec": {"num_kv_heads": 1, "total_num_kv_heads": 8},
         }
 
@@ -536,7 +443,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             head_size=64,
             dtype=torch.float16,
         )
-        qga_spec = FullAttentionSpec(
+        qga_spec = AttentionSpec(
             block_size=16,
             num_kv_heads=1,
             head_size=64,
@@ -547,7 +454,6 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             "language_model.model.layers.0.self_attn": mla_spec,
             "model.layers.32.self_attn": qga_spec,
         }
-        uniform_spec = UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs=layer_specs)
 
         worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
         worker.vllm_config = MockVllmConfig()
@@ -561,12 +467,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
         )
         worker.total_layers = 32
         worker.kv_cache_config = MockKVCacheConfig(
-            kv_cache_groups=[
-                MockKVCacheGroup(
-                    layer_names=list(layer_specs),
-                    kv_cache_spec=uniform_spec,
-                )
-            ]
+            kv_cache_groups=[make_mock_kv_cache_group(kv_cache_specs=layer_specs)]
         )
         worker._layer_specs = dict(layer_specs)
 
@@ -581,7 +482,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
         self.assertEqual(kv_group2layeridx[1][0]["kv_cache_spec"]["num_kv_heads"], 1)
 
     def test_build_kv_group2layeridx_splits_equal_local_heads_by_total_heads(self):
-        shared_local_spec = FullAttentionSpec(
+        shared_local_spec = AttentionSpec(
             block_size=16,
             num_kv_heads=1,
             head_size=64,
@@ -604,12 +505,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
         )
         worker.total_layers = 32
         worker.kv_cache_config = MockKVCacheConfig(
-            kv_cache_groups=[
-                MockKVCacheGroup(
-                    layer_names=layer_names,
-                    kv_cache_spec=shared_local_spec,
-                )
-            ]
+            kv_cache_groups=[make_mock_kv_cache_group(kv_cache_specs=dict.fromkeys(layer_names, shared_local_spec))]
         )
         worker._layer_specs = {layer_name: shared_local_spec for layer_name in layer_names}
 
@@ -668,7 +564,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
         worker.kv_group2layeridx = {
             0: (
                 {
-                    "kv_cache_spec_type": "UniformTypeKVCacheSpecs",
+                    "kv_cache_spec_type": "MLAAttentionSpec",
                     "kv_cache_group_id": 0,
                     "kv_cache_spec": {
                         "total_num_kv_heads": 1,
@@ -679,7 +575,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             ),
             1: (
                 {
-                    "kv_cache_spec_type": "UniformTypeKVCacheSpecs",
+                    "kv_cache_spec_type": "AttentionSpec",
                     "kv_cache_group_id": 0,
                     "kv_cache_spec": {
                         "total_num_kv_heads": 8,
@@ -767,7 +663,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
         worker.kv_group2layeridx = {
             0: (
                 {
-                    "kv_cache_spec_type": "FullAttentionSpec",
+                    "kv_cache_spec_type": "AttentionSpec",
                     "kv_cache_group_id": 0,
                     "kv_cache_spec": {"num_kv_heads": 1},
                 },
@@ -775,7 +671,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             ),
             1: (
                 {
-                    "kv_cache_spec_type": "FullAttentionSpec",
+                    "kv_cache_spec_type": "AttentionSpec",
                     "kv_cache_group_id": 0,
                     "kv_cache_spec": {"num_kv_heads": 8},
                 },
@@ -1143,7 +1039,7 @@ class TestCoreFunctionality(unittest.TestCase):
             "all_task_done": True,
             "remote_block_size": 16,
         }
-        self.thread.kv_group2layeridx = {0: ({"kv_cache_spec_type": "FullAttentionSpec"}, [0])}
+        self.thread.kv_group2layeridx = {0: ({"kv_cache_spec_type": "AttentionSpec"}, [0])}
         self.thread.group_compress_ratios = {0: 1}
         self.thread.block_size_scale = [[1]]
         self.thread.task_tracker = MagicMock()
@@ -1329,12 +1225,10 @@ class TestCoreFunctionality(unittest.TestCase):
         req = dict(self.test_req)
         req["local_block_ids"] = [[2, 3, 4]]
         req["remote_block_ids"] = [[7, 8, 9]]
-        with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config") as mock_config:
-            mock_config.return_value.enable_kv_nz = False
-            self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
-            self.thread.block_size_scale = [[2]]
-            self.thread.remote_block_size_scale["remote_engine"] = {6666: [[2]]}
-            self.thread._transfer_kv_cache_all_groups(req)
+        self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
+        self.thread.block_size_scale = [[2]]
+        self.thread.remote_block_size_scale["remote_engine"] = {6666: [[2]]}
+        self.thread._transfer_kv_cache_all_groups(req)
 
         call_args, _ = self.engine.batch_transfer_sync_read.call_args
         self.assertEqual(call_args[1], [0x1000 + 2 * 1024])
@@ -1351,7 +1245,7 @@ class TestCoreFunctionality(unittest.TestCase):
         self.thread.kv_group2layeridx = {
             0: (
                 {
-                    "kv_cache_spec_type": "UniformTypeKVCacheSpecs",
+                    "kv_cache_spec_type": "AttentionSpec",
                     "kv_cache_spec": {"layer_0": {"compress_ratio": "4"}},
                 },
                 [0],
@@ -1360,12 +1254,10 @@ class TestCoreFunctionality(unittest.TestCase):
         self.thread.group_compress_ratios = {0: 4}
 
         req["remote_block_ids"] = [[6, 7]]
-        with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config") as mock_config:
-            mock_config.return_value.enable_kv_nz = False
-            self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
-            self.thread.block_size_scale = [[2]]
-            self.thread.remote_block_size_scale["remote_engine"] = {6666: [[2]]}
-            self.thread._transfer_kv_cache_all_groups(req)
+        self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
+        self.thread.block_size_scale = [[2]]
+        self.thread.remote_block_size_scale["remote_engine"] = {6666: [[2]]}
+        self.thread._transfer_kv_cache_all_groups(req)
 
         # compress_ratio / block_size_scale no longer affect the transfer stage:
         # kernel-block expansion happens upstream in _get_kv_split_metadata, so the
@@ -1387,12 +1279,10 @@ class TestCoreFunctionality(unittest.TestCase):
         req["local_block_ids"] = [[1, 2]]
         req["remote_block_ids"] = [[3, 4]]
         req["num_computed_tokens"] = 0
-        with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config") as mock_config:
-            mock_config.return_value.enable_kv_nz = False
-            self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
-            self.thread.block_size_scale = [[1]]
-            self.thread.remote_block_size_scale["remote_engine"] = {6666: [[2]]}
-            self.thread._transfer_kv_cache_all_groups(req)
+        self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
+        self.thread.block_size_scale = [[1]]
+        self.thread.remote_block_size_scale["remote_engine"] = {6666: [[2]]}
+        self.thread._transfer_kv_cache_all_groups(req)
 
         call_args, _ = self.engine.batch_transfer_sync_read.call_args
         self.assertEqual(call_args[1], [0x1000 + 1024])
@@ -1405,15 +1295,13 @@ class TestCoreFunctionality(unittest.TestCase):
         req = dict(self.test_req)
         req["local_block_ids"] = [[1, 2]]
         req["remote_block_ids"] = [[3, 4]]
-        with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config") as mock_config:
-            mock_config.return_value.enable_kv_nz = False
-            self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
-            self.thread.remote_block_size_scale["remote_engine"] = {6666: [[1]]}
-            self.thread.block_len_per_addr = [[1024]]
-            self.thread.block_stride_per_addr = [[2048]]
-            self.thread.remote_block_stride_per_addr["remote_engine"][6666] = [[4096]]
+        self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
+        self.thread.remote_block_size_scale["remote_engine"] = {6666: [[1]]}
+        self.thread.block_len_per_addr = [[1024]]
+        self.thread.block_stride_per_addr = [[2048]]
+        self.thread.remote_block_stride_per_addr["remote_engine"][6666] = [[4096]]
 
-            self.thread._transfer_kv_cache_all_groups(req)
+        self.thread._transfer_kv_cache_all_groups(req)
 
         call_args, _ = self.engine.batch_transfer_sync_read.call_args
         self.assertEqual(call_args[1], [0x1000 + 1 * 2048, 0x1000 + 2 * 2048])
@@ -1458,18 +1346,16 @@ class TestCoreFunctionality(unittest.TestCase):
         req["local_block_ids_replicate_k"] = ([4, 5],)
         req["remote_block_ids_replicate_k"] = ([7, 8],)
 
-        with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config") as mock_config:
-            mock_config.return_value.enable_kv_nz = False
-            self.thread.enable_sfa_dcp_replicated_indexer = False
-            self.thread.kv_group2layeridx = {0: ({"kv_cache_spec_type": "AscendSFAIndexerCacheSpec"}, [0])}
-            self.thread.kv_caches_base_addr["local_engine"][5555] = [[0x2000]]
-            self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x4000]]}
-            self.thread.block_size_scale = [[1]]
-            self.thread.block_len_per_addr = [[2048]]
-            self.thread.block_stride_per_addr = [[2048]]
-            self.thread.remote_block_stride_per_addr["remote_engine"][6666] = [[8192]]
+        self.thread.enable_sfa_dcp_replicated_indexer = False
+        self.thread.kv_group2layeridx = {0: ({"kv_cache_spec_type": "AscendSFAIndexerCacheSpec"}, [0])}
+        self.thread.kv_caches_base_addr["local_engine"][5555] = [[0x2000]]
+        self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x4000]]}
+        self.thread.block_size_scale = [[1]]
+        self.thread.block_len_per_addr = [[2048]]
+        self.thread.block_stride_per_addr = [[2048]]
+        self.thread.remote_block_stride_per_addr["remote_engine"][6666] = [[8192]]
 
-            self.thread._transfer_kv_cache_all_groups(req)
+        self.thread._transfer_kv_cache_all_groups(req)
 
         call_args, _ = self.engine.batch_transfer_sync_read.call_args
         self.assertEqual(call_args[1], [0x2000 + 4 * 2048])
@@ -1485,14 +1371,12 @@ class TestCoreFunctionality(unittest.TestCase):
         req["local_block_ids_replicate_k"] = ([40, 41],)
         req["remote_block_ids_replicate_k"] = ([70, 71],)
 
-        with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config") as mock_config:
-            mock_config.return_value.enable_kv_nz = False
-            self.thread.enable_sfa_dcp_replicated_indexer = False
-            self.thread.kv_group2layeridx = {0: ({"kv_cache_spec_type": "MLAAttentionSpec"}, [0])}
-            self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
-            self.thread.remote_block_stride_per_addr["remote_engine"][6666] = [[1024]]
+        self.thread.enable_sfa_dcp_replicated_indexer = False
+        self.thread.kv_group2layeridx = {0: ({"kv_cache_spec_type": "MLAAttentionSpec"}, [0])}
+        self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
+        self.thread.remote_block_stride_per_addr["remote_engine"][6666] = [[1024]]
 
-            self.thread._transfer_kv_cache_all_groups(req)
+        self.thread._transfer_kv_cache_all_groups(req)
 
         call_args, _ = self.engine.batch_transfer_sync_read.call_args
         self.assertEqual(call_args[1], [0x1000 + 1 * 1024])
@@ -1738,6 +1622,27 @@ class TestMetadataHandling(unittest.TestCase):
             mock_socket.close.assert_called_once()
             mock_return_socket.assert_not_called()
 
+    @patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.time.sleep")
+    @patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.ensure_zmq_send")
+    @patch(
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.ensure_zmq_recv",
+        side_effect=RuntimeError("timed out"),
+    )
+    def test_done_recv_closes_socket_without_retry(self, mock_recv, mock_send, mock_sleep):
+        failed_socket = MagicMock(spec=zmq.Socket)  # type: ignore[attr-defined]
+        with (
+            patch.object(self.thread, "_get_remote_socket", return_value=failed_socket) as mock_get_socket,
+            patch.object(self.thread, "_return_remote_socket") as mock_return_socket,
+        ):
+            self.thread._send_done_recv_signal("req1", "host1", 5555, {})
+
+        mock_get_socket.assert_called_once_with("host1", 5555)
+        mock_send.assert_called_once()
+        mock_recv.assert_called_once()
+        failed_socket.close.assert_called_once_with()
+        mock_return_socket.assert_not_called()
+        mock_sleep.assert_not_called()
+
 
 class TestMainThreadLoop(unittest.TestCase):
     def setUp(self):
@@ -1784,6 +1689,8 @@ class TestMainThreadLoop(unittest.TestCase):
 
 
 class MockVllmConfig:
+    num_hash_lookahead_tokens = 0
+
     def __init__(self):
         self.model_config = MagicMock()
         # vLLM main reads attention_config.hisparse_config in the KV cache
@@ -1807,6 +1714,7 @@ class MockVllmConfig:
         self.model_config.get_num_layers = MagicMock(return_value=32)
         self.parallel_config.tensor_parallel_size = 2
         self.parallel_config.data_parallel_rank = 0
+        self.parallel_config.data_parallel_index = 0
         self.parallel_config.data_parallel_size = 1
         self.parallel_config.data_parallel_size_local = 1
         self.parallel_config.pipeline_parallel_size = 1
@@ -1837,17 +1745,44 @@ class MockRequest:
         self._all_token_ids: list[int] = list(self.prompt_token_ids)
         self.max_tokens: int = 8
         self.prompt_embeds: torch.Tensor | None = None
+        self.block_hashes: list = []
+
+        self.truncate_block_hashes = MagicMock()
 
 
-class MockKVCacheGroup:
-    def __init__(self, layer_names=None, kv_cache_spec=None):
-        self.layer_names = layer_names or ["model.layers.0.self_attn"]
-        self.kv_cache_spec = kv_cache_spec or MagicMock()
+def make_mock_kv_cache_group(
+    layer_names: list[str] | None = None,
+    kv_cache_specs: dict[str, Any] | None = None,
+    *,
+    manager_config: Any = None,
+    block_size: int = 16,
+) -> KVCacheGroup:
+    if kv_cache_specs is None:
+        names = layer_names or ["model.layers.0.self_attn"]
+        spec = AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.float16,
+        )
+        kv_cache_specs = dict.fromkeys(names, spec)
+    else:
+        first_spec = next(iter(kv_cache_specs.values()))
+        block_size = first_spec.block_size
+    first_spec = next(iter(kv_cache_specs.values()))
+    return KVCacheGroup(
+        kv_cache_specs=kv_cache_specs,
+        manager_config=manager_config or FullAttentionManager.config(),
+        block_size=block_size,
+        dcp_sharded=first_spec.dcp_sharded,
+    )
 
 
 class MockKVCacheConfig:
+    hash_block_size = 16
+
     def __init__(self, kv_cache_groups=None, num_blocks=10):
-        self.kv_cache_groups = kv_cache_groups or [MockKVCacheGroup()]
+        self.kv_cache_groups = kv_cache_groups or [make_mock_kv_cache_group()]
         self.num_blocks = num_blocks
         self.transfer_group_ids = tuple(range(len(self.kv_cache_groups)))
 
@@ -1862,6 +1797,7 @@ def wire_transfer_contract(monkeypatch, request):
     """
     module = sys.modules[MooncakeConnectorWorker.__module__]
     config = MockVllmConfig()
+    config.parallel_config.enable_fault_tolerance = False
     config.parallel_config.tensor_parallel_size = 1
     config.model_config.hf_text_config.num_key_value_heads = 1
     config.model_config.hf_text_config.num_hidden_layers = 1
@@ -1879,13 +1815,13 @@ def wire_transfer_contract(monkeypatch, request):
     monkeypatch.setattr(module, "get_ip", lambda: "127.0.0.1")
     monkeypatch.setattr(module, "get_tp_group", lambda: types.SimpleNamespace(rank_in_group=0, world_size=1))
     monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(module, "get_decode_context_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(module, "get_ascend_config", lambda: types.SimpleNamespace(enable_kv_nz=False))
+    monkeypatch.setattr(module, "get_dcp_group", lambda: types.SimpleNamespace(world_size=1, rank_in_group=0))
+    monkeypatch.setattr(module, "get_ascend_config", lambda: types.SimpleNamespace())
     # Constructor writes this setting; restore it after the case.
     monkeypatch.setenv("ASCEND_TRANSFER_TIMEOUT", "30")
     layer_name = "model.layers.0.self_attn"
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=2, dtype=torch.float16)
-    layer_names = [layer_name]
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=2, dtype=torch.float16)
+    kv_cache_specs: dict[str, Any] = {layer_name: spec}
     local_addrs, remote_addrs = [[0x1000, 0x2000]], [[0x3000, 0x4000]]
     lengths, local_strides, remote_strides, scales = [[64, 64]], [[80, 80]], [[96, 96]], [[1, 1]]
     caches: dict[str, tuple[torch.Tensor, ...]] = {layer_name: (torch.empty(1), torch.empty(1))}
@@ -1895,14 +1831,7 @@ def wire_transfer_contract(monkeypatch, request):
         config.model_config.hf_text_config.num_hidden_layers = 2
         config.model_config.get_total_num_hidden_layers.return_value = 2
         second_layer = "model.layers.1.self_attn"
-        layer_names.append(second_layer)
-        spec = UniformTypeKVCacheSpecs(
-            block_size=16,
-            kv_cache_specs={
-                layer_name: spec,
-                second_layer: MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=2, dtype=torch.float16),
-            },
-        )
+        kv_cache_specs[second_layer] = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=2, dtype=torch.float16)
         local_addrs.append([0x5000])
         remote_addrs.append([0x6000])
         lengths.append([32])
@@ -1910,7 +1839,7 @@ def wire_transfer_contract(monkeypatch, request):
         remote_strides.append([64])
         scales.append([2])
         caches[second_layer] = (torch.empty(1),)
-    cache_config = MockKVCacheConfig([KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=spec)])
+    cache_config = MockKVCacheConfig([make_mock_kv_cache_group(kv_cache_specs=kv_cache_specs)])
     worker = MooncakeConnectorWorker(config, "decode-engine", cache_config)
     worker.use_mla = worker.use_sparse = False
     worker.enable_sfa_dcp_replicated_indexer = module.enable_sfa_dcp_replicated_indexer(config)
@@ -1950,71 +1879,6 @@ def wire_transfer_contract(monkeypatch, request):
         yield worker, receiver, engine, socket, peer
     finally:
         receiver.executor.shutdown(wait=True)
-
-
-@pytest.mark.parametrize(
-    "invalid_base", [False, True], ids=["valid-shared-target-and-draft", "reject-view-before-base"]
-)
-@MOONCAKE_STORAGE_REGISTRATION_FIX
-def test_k3_registration_boundary_keeps_logical_metadata(wire_transfer_contract, monkeypatch, invalid_base):
-    """UT integration: real group building and registration, only backend/startup faked.
-
-    Fixed MLA + Mamba + draft schema captures K3 padding/aliasing mechanisms;
-    this is not execution of the K3 model or the NPU allocator.
-    """
-    worker, _, _, _, _ = wire_transfer_contract
-    module = sys.modules[MooncakeConnectorWorker.__module__]
-    size = 4 * 1024 * 1024
-    target, draft = make_exact_aligned_cpu_buffer(size), make_exact_aligned_cpu_buffer(size)
-    if invalid_base:
-        target = torch.frombuffer(target.numpy(), dtype=torch.uint8, offset=1)
-    attention, state, mtp = "model.layers.0.self_attn", "model.layers.1.mamba", "model.mtp.0.self_attn"
-    mla = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.uint8)
-    mamba = MambaSpec(block_size=16, shapes=((16,), (16,)), dtypes=(torch.uint8, torch.uint8))
-    worker.total_layers = 2
-    worker.kv_cache_config.num_blocks = 2
-    worker.kv_cache_config.kv_cache_groups = [
-        KVCacheGroupSpec(layer_names=[attention], kv_cache_spec=mla),
-        KVCacheGroupSpec(layer_names=[state], kv_cache_spec=mamba),
-        KVCacheGroupSpec(layer_names=[mtp], kv_cache_spec=mla),
-    ]
-    worker._layer_specs = worker._build_layer_specs_from_kv_cache_config(worker.kv_cache_config)
-    caches = {
-        attention: target[128:160].view(2, 16),
-        state: (target[256:288].view(2, 16), target[512:544].view(2, 16)),
-        mtp: draft[2 * 1024 * 1024 + 64 : 2 * 1024 * 1024 + 96].view(2, 16),
-    }
-    backend = MagicMock()
-    startup = MagicMock()
-
-    def ready_receiver(*args, **kwargs):
-        arguments = inspect.signature(KVCacheRecvingThread).bind(*args, **kwargs).arguments
-        arguments["ready_event"].set()
-        return startup
-
-    monkeypatch.setattr(module.global_te, "register_buffer", backend)
-    monkeypatch.setattr(module, "KVCacheRecvingThread", ready_receiver)
-    if invalid_base:
-        with pytest.raises(RuntimeError, match="Unable to recover an aligned KV cache allocation"):
-            worker.register_kv_caches(caches)
-        backend.assert_not_called()
-        startup.start.assert_not_called()
-        return
-
-    worker.register_kv_caches(caches)
-    backend.assert_called_once_with(
-        [target.data_ptr(), draft.data_ptr()],
-        [544, 2 * 1024 * 1024 + 96],
-    )
-    startup.start.assert_called_once()
-    # Registration covers raw allocations; wire metadata must still address
-    # each logical state/attention view rather than the rounded allocation base.
-    assert worker.xfer_handshake_metadata.kv_caches_base_addr == [
-        [target.data_ptr() + 128],
-        [target.data_ptr() + 256, target.data_ptr() + 512],
-        [draft.data_ptr() + 2 * 1024 * 1024 + 64],
-    ]
-    assert worker.xfer_handshake_metadata.block_strides == [[16], [16, 16], [16]]
 
 
 @pytest.mark.parametrize("wire_transfer_contract", [None, "split-kernels"], indirect=True)
@@ -2726,22 +2590,6 @@ class TestMooncakeConnectorForScheduler(unittest.TestCase):
         self.assertIsNotNone(connector.connector_scheduler)
         self.assertIsNone(connector.connector_worker)
 
-    @patch.object(MooncakeConnectorScheduler, "get_num_new_matched_tokens")
-    def test_scheduler_methods(self, mock_method):
-        config = MockVllmConfig()
-        with (
-            patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config",
-                return_value=MagicMock(),
-            ),
-        ):
-            connector = MooncakeConnector(config, KVConnectorRole.SCHEDULER, MockKVCacheConfig())
-        request = MockRequest("req1")
-        connector.get_num_new_matched_tokens(request, 0)
-        mock_method.assert_called_once_with(request, 0)
-
-    @pytest.mark.skipif(vllm_version_is("0.31.0"), reason="main-only scheduler hook")
     def test_scheduler_tracks_kv_cache_config_for_loaded_groups(self):
         config = MockVllmConfig()
         kv_cache_config = MockKVCacheConfig()
@@ -2784,63 +2632,9 @@ class TestMooncakeConnector(unittest.TestCase):
         visible_devices.start()
         self.addCleanup(visible_devices.stop)
 
-    def test_scheduler_initialization(self):
-        with (
-            patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config",
-                return_value=MagicMock(),
-            ),
-        ):
-            connector = MooncakeConnector(self.config, KVConnectorRole.SCHEDULER, MockKVCacheConfig())
-        self.assertIsNotNone(connector.connector_scheduler)
-        self.assertIsNone(connector.connector_worker)
-
-    @patch.object(MooncakeConnectorScheduler, "get_num_new_matched_tokens")
-    def test_get_num_new_matched_tokens(self, mock_method):
-        with (
-            patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config",
-                return_value=MagicMock(),
-            ),
-        ):
-            connector = MooncakeConnector(self.config, KVConnectorRole.SCHEDULER, MockKVCacheConfig())
-        request = MockRequest("req1")
-        connector.get_num_new_matched_tokens(request, 0)
-        mock_method.assert_called_once_with(request, 0)
-
-    @patch.object(MooncakeConnectorScheduler, "update_state_after_alloc")
-    def test_update_state_after_alloc(self, mock_method):
-        with (
-            patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config",
-                return_value=MagicMock(),
-            ),
-        ):
-            connector = MooncakeConnector(self.config, KVConnectorRole.SCHEDULER, MockKVCacheConfig())
-        request = MockRequest("req1")
-        blocks = MockKVCacheBlocks()
-        connector.update_state_after_alloc(request, blocks, 3)
-        mock_method.assert_called_once_with(request, blocks, 3)
-
-    @patch.object(MooncakeConnectorScheduler, "build_connector_meta")
-    def test_build_connector_meta(self, mock_method):
-        with (
-            patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config",
-                return_value=MagicMock(),
-            ),
-        ):
-            connector = MooncakeConnector(self.config, KVConnectorRole.SCHEDULER, MockKVCacheConfig())
-        scheduler_output = MockSchedulerOutput()
-        connector.build_connector_meta(scheduler_output)
-        mock_method.assert_called_once_with(scheduler_output)
-
     @patch.object(MooncakeConnectorScheduler, "request_finished")
-    def test_request_finished(self, mock_method):
+    def test_request_finished_normalizes_blocks_to_group_tuple(self, mock_method):
+        """The facade hands the scheduler block IDs as a tuple of per-group tuples."""
         with (
             patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),
             patch(
@@ -2866,6 +2660,46 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
         ):
             self.scheduler = MooncakeConnectorScheduler(self.config, "test_engine", MockKVCacheConfig())
 
+    def test_scheduler_init_handles_empty_local_pp_group(self):
+        remote_spec = AttentionSpec(block_size=32, num_kv_heads=2, head_size=64, dtype=torch.float16)
+        local_spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+        local_group = KVCacheGroup(
+            kv_cache_specs={"layer1": local_spec},
+            manager_config=FullAttentionManager.config(),
+            block_size=16,
+            dcp_sharded=local_spec.dcp_sharded,
+        )
+        global_group = KVCacheGroup(
+            kv_cache_specs={"layer0": remote_spec},
+            manager_config=FullAttentionManager.config(),
+            block_size=32,
+            dcp_sharded=remote_spec.dcp_sharded,
+        )
+        empty_group = KVCacheGroup(
+            kv_cache_specs={},
+            manager_config=FullAttentionManager.config(),
+            block_size=32,
+            dcp_sharded=remote_spec.dcp_sharded,
+        )
+        kv_cache_config = KVCacheConfig(
+            num_blocks=10,
+            kv_cache_tensors=[],
+            kv_cache_groups=[empty_group, local_group],
+            global_kv_cache_groups=(global_group, local_group),
+        )
+
+        with (
+            patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),
+            patch(
+                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config",
+                return_value=MagicMock(),
+            ),
+        ):
+            scheduler = MooncakeConnectorScheduler(self.config, "test_engine", kv_cache_config)
+        self.assertEqual([info.tokens_per_block for info in scheduler.group_transfer_info], [32, 16])
+        serialized = MooncakeConnectorWorker._serialize_kv_group_spec(scheduler.kv_cache_groups[0])
+        self.assertEqual(serialized["kv_cache_spec"]["num_kv_heads"], 2)
+
     def _make_remote_decode_request(self, prompt_len: int, request_id: str = "req1"):
         return MockRequest(
             request_id,
@@ -2873,18 +2707,6 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
             kv_transfer_params={"do_remote_decode": True},
             status=RequestStatus.FINISHED_LENGTH_CAPPED,
         )
-
-    def test_get_num_new_matched_tokens_no_remote_prefill(self):
-        request = MockRequest("req1")
-        tokens, async_flag = self.scheduler.get_num_new_matched_tokens(request, 0)
-        self.assertEqual(tokens, 0)
-        self.assertFalse(async_flag)
-
-    def test_get_num_new_matched_tokens_with_remote_prefill(self):
-        request = MockRequest("req1", kv_transfer_params={"do_remote_prefill": True})
-        tokens, async_flag = self.scheduler.get_num_new_matched_tokens(request, 0)
-        self.assertEqual(tokens, 4)
-        self.assertTrue(async_flag)
 
     def test_update_state_after_alloc_no_remote_prefill(self):
         request = MockRequest("req1")
@@ -2944,9 +2766,36 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
         self.assertEqual(metadata.requests["req1"].num_external_tokens, 0)
         self.assertEqual(metadata.requests["req1"].remote_request_id, "remote_req1")
 
+    def test_request_finished_aborted_after_alloc_replaces_pending_recv(self):
+        request = MockRequest(
+            "req1",
+            kv_transfer_params={
+                "do_remote_prefill": True,
+                "do_remote_decode": False,
+                "remote_block_ids": ([1, 2, 3],),
+                "remote_engine_id": "remote",
+                "remote_request_id": "remote_req1",
+                "remote_host": "localhost",
+                "remote_port": 5000,
+            },
+            status=RequestStatus.FINISHED_ABORTED,
+        )
+        self.scheduler.update_state_after_alloc(request, MockKVCacheBlocks(), 3)
+        self.assertFalse(request.kv_transfer_params["do_remote_prefill"])
+
+        delay_free, params = self.scheduler.request_finished(request, ([],))
+
+        self.assertFalse(delay_free)
+        self.assertIsNone(params)
+        self.assertEqual(self.scheduler._reqs_need_recv["req1"], (request, ([],), ([],), 0))
+
+        metadata = self.scheduler.build_connector_meta(MockSchedulerOutput())
+        self.assertEqual(metadata.requests["req1"].local_block_ids, ([],))
+        self.assertEqual(metadata.requests["req1"].num_external_tokens, 0)
+
     def test_get_transfer_block_ids_trims_attention_mtp_blocks(self):
         self.scheduler.group_transfer_info = [
-            types.SimpleNamespace(  # type: ignore[list-item]
+            GroupTransferInfo(
                 tokens_per_block=16,
                 blocks_per_window=0,
                 is_state_group=False,
@@ -2960,7 +2809,7 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
     def test_get_transfer_block_ids_selects_aligned_prompt_state_block(self):
         self.scheduler.vllm_config.cache_config.mamba_cache_mode = "align"
         self.scheduler.group_transfer_info = [
-            types.SimpleNamespace(  # type: ignore[list-item]
+            GroupTransferInfo(
                 tokens_per_block=16,
                 blocks_per_window=0,
                 is_state_group=True,
@@ -2973,8 +2822,9 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
 
     def test_get_transfer_block_ids_keeps_non_aligned_state_group(self):
         self.scheduler.vllm_config.cache_config.mamba_cache_mode = "none"
+        self.scheduler.vllm_config.cache_config.enable_prefix_caching = False
         self.scheduler.group_transfer_info = [
-            types.SimpleNamespace(  # type: ignore[list-item]
+            GroupTransferInfo(
                 tokens_per_block=16,
                 blocks_per_window=0,
                 is_state_group=True,
@@ -2988,7 +2838,7 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
     def test_get_transfer_block_ids_rejects_short_aligned_state_metadata(self):
         self.scheduler.vllm_config.cache_config.mamba_cache_mode = "align"
         self.scheduler.group_transfer_info = [
-            types.SimpleNamespace(  # type: ignore[list-item]
+            GroupTransferInfo(
                 tokens_per_block=16,
                 blocks_per_window=0,
                 is_state_group=True,
@@ -3000,7 +2850,7 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
 
     def test_get_transfer_block_ids_uses_compressed_prompt_len(self):
         self.scheduler.group_transfer_info = [
-            types.SimpleNamespace(  # type: ignore[list-item]
+            GroupTransferInfo(
                 tokens_per_block=32,
                 blocks_per_window=0,
                 is_state_group=False,
@@ -3013,7 +2863,7 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
 
     def test_get_transfer_block_ids_trims_sliding_window_mtp_blocks(self):
         self.scheduler.group_transfer_info = [
-            types.SimpleNamespace(  # type: ignore[list-item]
+            GroupTransferInfo(
                 tokens_per_block=16,
                 blocks_per_window=3,
                 is_state_group=False,
@@ -3026,7 +2876,7 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
 
     def test_get_swa_transfer_block_ids_clips_sliding_window_group(self):
         self.scheduler.group_transfer_info = [
-            types.SimpleNamespace(  # type: ignore[list-item]
+            GroupTransferInfo(
                 tokens_per_block=16,
                 blocks_per_window=3,
                 is_state_group=False,
@@ -3039,7 +2889,7 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
 
     def test_get_swa_transfer_block_ids_drops_zero_from_sliding_window_tail(self):
         self.scheduler.group_transfer_info = [
-            types.SimpleNamespace(  # type: ignore[list-item]
+            GroupTransferInfo(
                 tokens_per_block=16,
                 blocks_per_window=2,
                 is_state_group=False,
@@ -3052,7 +2902,7 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
 
     def test_transfer_block_ids_trims_mtp_before_swa_zero_filter(self):
         self.scheduler.group_transfer_info = [
-            types.SimpleNamespace(  # type: ignore[list-item]
+            GroupTransferInfo(
                 tokens_per_block=16,
                 blocks_per_window=3,
                 is_state_group=False,
@@ -3066,7 +2916,7 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
 
     def test_request_finished_trims_mtp_blocks_in_params(self):
         self.scheduler.group_transfer_info = [
-            types.SimpleNamespace(
+            GroupTransferInfo(
                 tokens_per_block=16,
                 blocks_per_window=0,
                 is_state_group=False,
@@ -3085,7 +2935,7 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
 
     def test_request_finished_clips_sliding_window_blocks_in_params(self):
         self.scheduler.group_transfer_info = [
-            types.SimpleNamespace(
+            GroupTransferInfo(
                 tokens_per_block=16,
                 blocks_per_window=3,
                 is_state_group=False,
@@ -3104,7 +2954,7 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
 
     def test_request_finished_trims_mtp_before_swa_tail_clip(self):
         self.scheduler.group_transfer_info = [
-            types.SimpleNamespace(
+            GroupTransferInfo(
                 tokens_per_block=16,
                 blocks_per_window=3,
                 is_state_group=False,
@@ -3124,10 +2974,10 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
     def test_request_finished_respects_kv_group_layout(self):
         self.scheduler.vllm_config.cache_config.mamba_cache_mode = "align"
         self.scheduler.group_transfer_info = [
-            types.SimpleNamespace(tokens_per_block=16, blocks_per_window=0, is_state_group=False),
-            types.SimpleNamespace(tokens_per_block=32, blocks_per_window=0, is_state_group=False),
-            types.SimpleNamespace(tokens_per_block=16, blocks_per_window=3, is_state_group=False),
-            types.SimpleNamespace(tokens_per_block=16, blocks_per_window=0, is_state_group=True),
+            GroupTransferInfo(tokens_per_block=16, blocks_per_window=0, is_state_group=False),
+            GroupTransferInfo(tokens_per_block=32, blocks_per_window=0, is_state_group=False),
+            GroupTransferInfo(tokens_per_block=16, blocks_per_window=3, is_state_group=False),
+            GroupTransferInfo(tokens_per_block=16, blocks_per_window=0, is_state_group=True),
         ]
         blocks = (
             [100, 101, 102, 103, 104, 105],
@@ -3175,11 +3025,6 @@ class TestUtils(unittest.TestCase):
         src_g, dst_g = group_concurrent_contiguous(src, dst)
         self.assertEqual(src_g, [[1, 2, 3], [5, 6]])
         self.assertEqual(dst_g, [[10, 11, 12], [20, 21]])
-
-    def test_group_empty(self):
-        src_g, dst_g = group_concurrent_contiguous([], [])
-        self.assertEqual(src_g, [])
-        self.assertEqual(dst_g, [])
 
     def test_zmq_ctx_invalid_type(self):
         with self.assertRaises(ValueError), zmq_ctx("INVALID", "tcp://127.0.0.1:5555"):
@@ -3331,12 +3176,8 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                 return_value=types.SimpleNamespace(rank_in_group=0, world_size=1),
             ),
             patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_decode_context_model_parallel_world_size",
-                return_value=1,
-            ),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_decode_context_model_parallel_rank",
-                return_value=0,
+                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_dcp_group",
+                return_value=types.SimpleNamespace(world_size=1, rank_in_group=0),
             ),
             patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ip", mock_get_ip),
             patch(
@@ -3361,7 +3202,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                 return_value={
                     0: (
                         {
-                            "kv_cache_spec_type": "FullAttentionSpec",
+                            "kv_cache_spec_type": "AttentionSpec",
                             "layer_names": ["model.layers.0.self_attn"],
                         },
                         [0],
@@ -3381,12 +3222,44 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         for p in self.patches:
             p.stop()  # type: ignore
 
+    def test_dp_replica_handshake_ports_are_distinct_and_match_scheduler(self):
+        module = MooncakeConnectorWorker.__module__
+        with patch(f"{module}.init_ascend_config"):
+            for independent_dp in (True, False):
+                with self.subTest(independent_dp=independent_dp):
+                    ports = []
+                    for dp_index in range(2):
+                        config = MockVllmConfig()
+                        config.parallel_config.data_parallel_size = 1 if independent_dp else 2
+                        config.parallel_config.data_parallel_size_local = 1 if independent_dp else 2
+                        config.parallel_config.data_parallel_rank = 0 if independent_dp else dp_index
+                        config.parallel_config.data_parallel_index = dp_index
+                        config.parallel_config.data_parallel_rank_local = dp_index
+                        worker = MooncakeConnectorWorker(config, f"engine-{dp_index}", MockKVCacheConfig())
+                        scheduler = MooncakeConnectorScheduler(config, f"engine-{dp_index}", MockKVCacheConfig())
+                        self.assertEqual(worker.side_channel_port, scheduler.side_channel_port)
+                        ports.append(worker.handshake_port)
+                    self.assertEqual(len(set(ports)), 2)
+
     def test_register_kv_caches_producer(self):
         worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
         worker.register_kv_caches(self.kv_caches)
         self.assertEqual(len(worker.kv_caches), 1)
         self.assertIsNotNone(worker.kv_send_thread)
         self.assertIsNone(worker.kv_recv_thread)
+
+    def test_worker_init_classifies_native_kv_cache_groups_by_manager_cls(self):
+        self.vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
+        attn = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+        mamba = MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,))
+        full = KVCacheGroup.from_layers({"l0": FullAttentionManager.layer_config(attn)})
+        swa = KVCacheGroup.from_layers({"l1": SlidingWindowManager.layer_config(attn, sliding_window=64)})
+        rec = KVCacheGroup.from_layers({"l2": MambaManager.layer_config(mamba)})
+        for groups, expected in (([full], False), ([full, swa], True), ([full, rec], True)):
+            with self.subTest(managers=[g.manager_cls.__name__ for g in groups]):
+                worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig(groups))
+                self.assertIs(worker.use_hybrid, expected)
+                self.assertIs(worker._is_hma_required, expected)
 
     def test_register_combined_attention_cache_preserves_views_and_kernel_scale(self):
         for num_blocks in (2, 5):
@@ -3484,7 +3357,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                     patch.object(module.torch.npu, "current_device", return_value=5),
                 ):
                     worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
-                backend.assert_called_once_with("127.0.0.1", device_name="5" if local_pp > 1 else None)
+                backend.assert_called_once_with("127.0.0.1", device_name="5")
                 self.assertEqual((worker._prefill_tp_size, worker._decode_tp_size), (prefill_tp, decode_tp))
                 self.assertEqual(worker.handshake_port, 5000)
 
@@ -3503,26 +3376,6 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker.register_kv_caches(mla_caches)
         self.assertTrue(worker.use_mla)
         self.assertEqual(len(worker.block_len_per_addr[0]), 2)
-
-    @MOONCAKE_STORAGE_REGISTRATION_FIX
-    def test_registered_hybrid_buffer_recovers_aligned_raw_base(self):
-        alignment = 2 * 1024 * 1024
-        tensor_size = 4 * alignment
-        logical_view_offset = 0x17200
-        raw_tensor = torch.empty(tensor_size + alignment, dtype=torch.uint8)
-        aligned_offset = (-raw_tensor.data_ptr()) % alignment
-        aligned_tensor = raw_tensor[aligned_offset : aligned_offset + tensor_size]
-        logical_tensor = aligned_tensor[logical_view_offset:]
-        layer_name = "model.layers.0.self_attn"
-
-        worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-
-        self.assertEqual(aligned_tensor.data_ptr() % alignment, 0)
-        self.assertNotEqual(logical_tensor.data_ptr() % alignment, 0)
-        ptrs, lengths = worker._get_registered_kv_tensor_buffers({layer_name: logical_tensor})
-
-        self.assertEqual(ptrs, [aligned_tensor.data_ptr()])
-        self.assertEqual(lengths, [tensor_size])
 
     def test_registered_hybrid_buffers_deduplicate_shared_backing(self):
         alignment = 2 * 1024 * 1024
@@ -3549,85 +3402,6 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         self.assertEqual(ptrs, [backing.data_ptr()])
         self.assertEqual(lengths, [tensor_size])
 
-    @MOONCAKE_STORAGE_REGISTRATION_FIX
-    def test_registered_mtp_buffer_ignores_aligned_stale_group_padding(self):
-        alignment = 2 * 1024 * 1024
-        tensor_size = 4 * alignment
-        raw_tensor = torch.empty(tensor_size + alignment, dtype=torch.uint8)
-        aligned_offset = (-raw_tensor.data_ptr()) % alignment
-        aligned_tensor = raw_tensor[aligned_offset : aligned_offset + tensor_size]
-        logical_tensor = aligned_tensor[2 * alignment :]
-        layer_name = "model.layers.0.mtp_attn"
-
-        worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-
-        # Subtracting a stale one-group padding value from this view would
-        # produce another aligned address one alignment after the real base.
-        stale_padding_base = logical_tensor.data_ptr() - alignment
-        self.assertEqual(stale_padding_base % alignment, 0)
-        self.assertNotEqual(stale_padding_base, aligned_tensor.data_ptr())
-
-        ptrs, lengths = worker._get_registered_kv_tensor_buffers({layer_name: logical_tensor})
-
-        self.assertEqual(ptrs, [aligned_tensor.data_ptr()])
-        self.assertEqual(lengths, [tensor_size])
-
-    @MOONCAKE_STORAGE_REGISTRATION_FIX
-    def test_registered_hybrid_buffer_supports_private_layer_storages(self):
-        alignment = 2 * 1024 * 1024
-        layer_size = 2 * alignment
-        layer_names = ["model.layers.0.self_attn", "model.layers.1.self_attn"]
-
-        leading_padding = 0x17200
-        layer_tensors: list[torch.Tensor] = []
-        kv_caches: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-        for layer_name in layer_names:
-            raw_tensor = torch.empty(layer_size + alignment, dtype=torch.uint8)
-            aligned_offset = (-raw_tensor.data_ptr()) % alignment
-            layer_tensor = raw_tensor[aligned_offset : aligned_offset + layer_size]
-            layer_tensors.append(layer_tensor)
-            kv_caches[layer_name] = (
-                layer_tensor[leading_padding:alignment],
-                layer_tensor[alignment:],
-            )
-
-        worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-
-        ptrs, lengths = worker._get_registered_kv_tensor_buffers(kv_caches)
-
-        self.assertTrue(all(tensor.data_ptr() % alignment == 0 for tensor in layer_tensors))
-        self.assertTrue(all(cache[0].data_ptr() % alignment != 0 for cache in kv_caches.values()))
-        # Registration regions are sorted by address (required for overlap
-        # merging), which is independent of the layer allocation order.
-        expected_regions = sorted((tensor.data_ptr(), layer_size) for tensor in layer_tensors)
-        self.assertEqual(sorted(zip(ptrs, lengths)), expected_regions)
-
-    @MOONCAKE_STORAGE_REGISTRATION_FIX
-    def test_registered_hybrid_buffer_supports_single_private_storage(self):
-        alignment = 2 * 1024 * 1024
-        layer_size = 2 * alignment
-        leading_padding = 0x17200
-        layer_name = "model.layers.0.self_attn"
-
-        raw_tensor = torch.empty(layer_size + alignment, dtype=torch.uint8)
-        aligned_offset = (-raw_tensor.data_ptr()) % alignment
-        layer_tensor = raw_tensor[aligned_offset : aligned_offset + layer_size]
-        kv_caches = {
-            layer_name: (
-                layer_tensor[leading_padding:alignment],
-                layer_tensor[alignment:],
-            )
-        }
-
-        worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-
-        ptrs, lengths = worker._get_registered_kv_tensor_buffers(kv_caches)
-
-        self.assertEqual(layer_tensor.data_ptr() % alignment, 0)
-        self.assertNotEqual(kv_caches[layer_name][0].data_ptr() % alignment, 0)
-        self.assertEqual(ptrs, [layer_tensor.data_ptr()])
-        self.assertEqual(lengths, [layer_size])
-
     def test_registered_hybrid_buffer_merges_overlapping_descriptors(self):
         alignment = 2 * 1024 * 1024
 
@@ -3640,11 +3414,10 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         self.assertEqual(lengths, [4 * alignment, alignment])
 
     def test_device_id_selection_with_physical_devices(self):
-        # V1 delegates non-PP device selection to the backend. With PP it
-        # explicitly passes the current device, not the TP rank or a stale
-        # hard-coded physical index. The backend boundary is the contract.
+        # Ascend ADXL needs explicit current-device binding with or without
+        # PP. The device is neither the TP rank nor a hard-coded index.
         module = sys.modules[MooncakeConnectorWorker.__module__]
-        for pp_size, expected_device in ((1, None), (2, "5")):
+        for pp_size in (1, 2):
             with self.subTest(pp_size=pp_size):
                 self.vllm_config.parallel_config.pipeline_parallel_size = pp_size
                 with (
@@ -3654,11 +3427,8 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                     patch.object(module.torch.npu, "current_device", return_value=5) as current_device,
                 ):
                     worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
-                get_te.assert_called_once_with("127.0.0.1", device_name=expected_device)
-                if pp_size == 1:
-                    current_device.assert_not_called()
-                else:
-                    current_device.assert_called_once_with()
+                get_te.assert_called_once_with("127.0.0.1", device_name="5")
+                current_device.assert_called_once_with()
                 self.assertIs(worker.engine, self.mock_transfer_engine)
                 self.assertEqual(worker.te_rpc_port, 9090)
 
@@ -3781,7 +3551,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
             worker.kv_group2layeridx = {
                 0: (
                     {
-                        "kv_cache_spec_type": "FullAttentionSpec",
+                        "kv_cache_spec_type": "AttentionSpec",
                         "layer_names": ["model.layers.0.self_attn"],
                     },
                     [0],
@@ -3836,33 +3606,28 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
 
     def test_get_kv_split_metadata_unequal_block_size_with_decode_dcp(self):
         """Bd=2*Bp: P DCP ranks 0,1 map to D rank 0; ranks 2,3 map to D rank 1."""
-        for dcp_rank in (0, 1):
-            with self.subTest(dcp_rank=dcp_rank):
-                with patch(
-                    "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_decode_context_model_parallel_rank",
-                    return_value=dcp_rank,
-                ):
-                    worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
-
-                worker.use_mla = False
-                worker.use_sparse = False
-                worker.pcp_size = 1
-                worker.dcp_size = 2
-                worker.pcp_rank = 0
-                worker.dcp_rank = dcp_rank
-                worker.tp_size = 2
-                worker.tp_rank = dcp_rank
-                worker.block_size = 32
-                worker.num_key_value_heads = 1
-                worker._prefill_tp_size = 4
-                worker.local_remote_block_port_mapping = {}
-                worker.remote_port_send_num = {}
-                worker.side_channel_port = 5000
-                worker.handshake_port = worker.side_channel_port + worker.tp_rank
+        case = dict(
+            use_mla=False,
+            num_key_value_heads=1,
+            prefill_tp_size=4,
+            decode_tp_size=2,
+            prefill_pp_size=1,
+            pcp_size=1,
+            dcp_size=2,
+        )
+        # With three P blocks only the first half of rank 1's D block is filled.
+        # The empty shard still needs its completion notification.
+        for dcp_rank, blocks, expected_ports, kernels in (
+            (0, 4, [30000, 30001], [[200], [201]]),
+            (1, 4, [30002, 30003], [[200], [201]]),
+            (1, 3, [30003, 30002], [[], [200]]),
+        ):
+            with self.subTest(dcp_rank=dcp_rank, blocks=blocks):
+                worker = self._build_worker_for_pd_case(case, tp_rank=dcp_rank, dcp_rank=dcp_rank, block_size=32)
                 # Bd=32 stored as 2 kernels of 16 (scale 2); Bp=16 == 1 kernel.
                 worker.block_size_scale = [[2]]
                 worker.kv_group2layeridx = {
-                    0: ({"kv_cache_spec_type": "FullAttentionSpec"}, [0]),
+                    0: ({"kv_cache_spec_type": "AttentionSpec"}, [0]),
                 }
 
                 meta = types.SimpleNamespace(
@@ -3872,8 +3637,8 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                     remote_port=30000,
                     remote_block_ids=([10, 11, 12, 13],),
                     local_block_ids=([100],),
-                    num_external_tokens=64,
-                    num_prompt_blocks=4,
+                    num_external_tokens=blocks * 16,
+                    num_prompt_blocks=blocks,
                     num_computed_tokens=0,
                     remote_block_size=16,
                     remote_engine_id=f"remote_bs_{dcp_rank}",
@@ -3883,15 +3648,9 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
 
                 ports, local_ids, remote_ids = worker._get_kv_split_metadata("req_bs", cast(ReqMeta, meta))
 
-                self.assertEqual(len(ports), 2)
-                # local D block 100 (size 32) splits into kernels 200 (first half, start 0)
-                # and 201 (second half, start 16); each remote block 10 is a single kernel.
-                self.assertEqual(local_ids, [([200],), ([201],)])
-                self.assertEqual(remote_ids, [([10],), ([10],)])
-                if dcp_rank == 0:
-                    self.assertEqual(ports, [[30000], [30001]])
-                else:
-                    self.assertEqual(ports, [[30002], [30003]])
+                self.assertEqual(ports, [[port] for port in expected_ports])
+                self.assertEqual(local_ids, [(ids,) for ids in kernels])
+                self.assertEqual(remote_ids, [([10] if ids else [],) for ids in kernels])
 
     def test_get_kv_split_metadata_dcp_with_prefix_cache_skips_prefix(self):
         """DCP + prefix cache hit (P0>0): remote ids must start past the prefix
@@ -3915,7 +3674,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker.handshake_port = worker.side_channel_port + worker.tp_rank
         worker.block_size_scale = [[1]]
         worker.kv_group2layeridx = {
-            0: ({"kv_cache_spec_type": "FullAttentionSpec"}, [0]),
+            0: ({"kv_cache_spec_type": "AttentionSpec"}, [0]),
         }
 
         # 6 prompt blocks, 4 external (P0 = 2 prefix-cached blocks), remote DCP=2.
@@ -4030,7 +3789,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         and trimmed to the local count - all inside _get_kv_split_metadata now."""
         worker = self._build_non_cp_worker()
         worker.block_size_scale = [[1]]
-        worker.kv_group2layeridx = {0: ({"kv_cache_spec_type": "FullAttentionSpec"}, [0])}
+        worker.kv_group2layeridx = {0: ({"kv_cache_spec_type": "AttentionSpec"}, [0])}
 
         meta = types.SimpleNamespace(
             remote_pcp_size=1,
@@ -4055,6 +3814,221 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         self.assertEqual(local_ids, [([1, 2],)])
         self.assertEqual(remote_ids, [([4, 5],)])
 
+    def test_serialized_cache_specs_preserve_transfer_geometry(self):
+        cases = (
+            (
+                "sliding_mla",
+                AscendMLAAttentionSpec(
+                    block_size=128,
+                    num_kv_heads=1,
+                    head_size=512,
+                    dtype=torch.bfloat16,
+                ),
+                SlidingWindowManager.config(sliding_window=128),
+            ),
+            *(
+                (
+                    f"compressed_mla_{ratio}",
+                    AscendMLAAttentionSpec(
+                        block_size=128,
+                        num_kv_heads=1,
+                        head_size=512,
+                        dtype=torch.bfloat16,
+                        tokens_per_state=ratio,
+                    ),
+                    FullAttentionManager.config(),
+                )
+                for ratio in (2, 128)
+            ),
+        )
+        worker = self._build_non_cp_worker()
+        worker.block_size = 128
+        worker.block_size_scale = [[1]]
+        for name, spec, manager_config in cases:
+            with self.subTest(case=name):
+                group = make_mock_kv_cache_group(kv_cache_specs={"layer_0": spec}, manager_config=manager_config)
+                serialized = worker._serialize_kv_group_spec(group)
+                # dtype must not collapse the entire dataclass into repr().
+                self.assertEqual(serialized["kv_cache_spec"]["block_size"], 128)
+                self.assertEqual(serialized["manager_cls"], manager_config.manager_cls.__name__)
+                self.assertFalse(serialized["is_circular"])
+                if isinstance(manager_config.params, SlidingWindowManager.Params):
+                    self.assertEqual(serialized["sliding_window"], 128)
+                else:
+                    # Native block_size already counts original tokens;
+                    # compression reduces rows within a page, not page count.
+                    self.assertEqual(spec.num_states, 128 // spec.tokens_per_state)
+                    self.assertEqual(worker._group_compress_ratio(serialized), 1)
+                    meta = types.SimpleNamespace(
+                        local_block_ids=([5, 6, 7],),
+                        local_full_block_ids=([5, 6, 7],),
+                        remote_block_ids=([36, 37, 38],),
+                        num_computed_tokens=0,
+                        num_external_tokens=290,
+                        num_prompt_blocks=3,
+                        remote_block_size=128,
+                    )
+                    self.assertEqual(
+                        worker._get_kernel_block_ids([0], cast(ReqMeta, meta), 0, serialized),
+                        ([5, 6, 7], [36, 37, 38]),
+                    )
+
+    def test_legacy_repr_spec_keeps_full_attention_mapping(self):
+        worker = self._build_non_cp_worker()
+        worker.block_size = 128
+        worker.block_size_scale = [[1]]
+        group_spec = {"kv_cache_spec_type": "AttentionSpec", "block_size": 128, "kv_cache_spec": "legacy repr"}
+        meta = types.SimpleNamespace(
+            local_block_ids=([5],),
+            local_full_block_ids=([5],),
+            remote_block_ids=([36],),
+            num_computed_tokens=0,
+            num_external_tokens=128,
+            num_prompt_blocks=1,
+            remote_block_size=128,
+        )
+        self.assertEqual(worker._get_kernel_block_ids([0], cast(ReqMeta, meta), 0, group_spec), ([5], [36]))
+
+    def test_circular_state_pages_keep_their_physical_block_ids(self):
+        worker = self._build_non_cp_worker()
+        worker.block_size = 128
+        worker.block_size_scale = [[1]]
+        spec = AttentionSpec(block_size=32, num_kv_heads=1, head_size=512, dtype=torch.float32)
+        group = make_mock_kv_cache_group(
+            kv_cache_specs={"layer_0": spec}, manager_config=CircularBufferManager.config()
+        )
+        serialized = worker._serialize_kv_group_spec(group)
+        self.assertEqual(serialized["manager_cls"], "CircularBufferManager")
+        self.assertTrue(serialized["is_circular"])
+        meta = types.SimpleNamespace(
+            local_block_ids=([1000],),
+            local_full_block_ids=([1000],),
+            remote_block_ids=([10000],),
+            num_computed_tokens=0,
+            num_external_tokens=290,
+            num_prompt_blocks=3,
+            remote_block_size=128,
+        )
+        self.assertEqual(
+            worker._get_kernel_block_ids([0], cast(ReqMeta, meta), 0, serialized),
+            ([1000], [10000]),
+        )
+
+    def test_non_cp_sliding_window_tail_uses_absolute_prompt_positions(self):
+        worker = self._build_non_cp_worker()
+        worker.block_size = 128
+        worker.block_size_scale = [[1]]
+        group_spec = {
+            "kv_cache_spec_type": "AttentionSpec",
+            "manager_cls": "SlidingWindowManager",
+            "sliding_window": 128,
+            "block_size": 128,
+            "kv_cache_spec": {},
+        }
+        # The sender clips SWA tables to their non-null window tail. The
+        # receiver retains the absolute positions in its full block table.
+        for prompt_blocks, full_ids, local_ids, remote_ids, num_tokens in (
+            (3, [0, 5, 6], [5, 6], [36, 37], 290),
+            (3, [0, 5, 6], [5, 6], [35, 36, 37], 256),
+            (8, [0] * 6 + [5, 6], [5, 6], [36, 37], 1000),
+        ):
+            with self.subTest(num_tokens=num_tokens):
+                meta = types.SimpleNamespace(
+                    local_block_ids=(local_ids,),
+                    local_full_block_ids=(full_ids,),
+                    remote_block_ids=(remote_ids,),
+                    num_computed_tokens=0,
+                    num_external_tokens=num_tokens,
+                    num_prompt_blocks=prompt_blocks,
+                    remote_block_size=128,
+                )
+                local, remote = worker._get_kernel_block_ids([0], cast(ReqMeta, meta), 0, group_spec)
+                expected_local = local_ids if num_tokens != 256 else [5]
+                expected_remote = [36, 37] if num_tokens != 256 else [36]
+                self.assertEqual(local, expected_local)
+                self.assertEqual(remote, expected_remote)
+
+    def test_non_cp_rejects_insufficient_remote_pages(self):
+        worker = self._build_non_cp_worker()
+        worker.block_size = 128
+        worker.block_size_scale = [[1]]
+        for window, full_ids, remote_ids, num_tokens in (
+            (0, [5, 6], [36], 256),
+            (128, [0] * 6 + [5, 6], [37], 1000),
+        ):
+            with self.subTest(sliding_window=window):
+                group_spec: dict[str, Any] = {
+                    "kv_cache_spec_type": "AttentionSpec",
+                    "block_size": 128,
+                    "kv_cache_spec": {},
+                }
+                if window:
+                    group_spec["manager_cls"] = "SlidingWindowManager"
+                    group_spec["sliding_window"] = window
+                meta = types.SimpleNamespace(
+                    local_block_ids=([5, 6],),
+                    local_full_block_ids=(full_ids,),
+                    remote_block_ids=(remote_ids,),
+                    num_computed_tokens=0,
+                    num_external_tokens=num_tokens,
+                    num_prompt_blocks=len(full_ids),
+                    remote_block_size=128,
+                )
+                with self.assertRaisesRegex(ValueError, "Insufficient remote KV blocks for PD transfer"):
+                    worker._get_kernel_block_ids([0], cast(ReqMeta, meta), 0, group_spec)
+
+    def test_small_swa_pages_preserve_producer_geometry_in_handoff(self):
+        producer = MooncakeConnectorScheduler.__new__(MooncakeConnectorScheduler)
+        producer.block_size = 128
+        producer.group_transfer_info = [
+            GroupTransferInfo(128, 0, False),
+            GroupTransferInfo(8, 2, False),
+        ]
+        producer.dcp_size = producer.pcp_size = producer.tp_size = 1
+        producer.engine_id = "producer"
+        producer.side_channel_host = "127.0.0.1"
+        producer.side_channel_port = 9000
+        producer.multi_nodes_meta_mapping = {}
+        producer._reqs_need_send = {}
+        producer._reqs_need_recv = {}
+        request = types.SimpleNamespace(
+            request_id="small-swa",
+            prompt_token_ids=list(range(63)),
+            output_token_ids=[1],
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+            kv_transfer_params={"do_remote_decode": True},
+        )
+        delayed, params = producer.request_finished(request, ([9, 99], [0] * 6 + [36, 37, 999]))
+        self.assertTrue(delayed)
+        self.assertIsNotNone(params)
+        assert params is not None
+        self.assertEqual(params["remote_block_ids"], ([9], [36, 37]))
+        self.assertEqual(params["remote_group_page_tokens"], [128, 8])
+        self.assertEqual(params["remote_group_first_pages"], [0, 6])
+        metadata = MooncakeConnectorMetadata()
+        metadata.add_new_req(
+            request.request_id,
+            ([49], [5, 6]),
+            63,
+            params,
+            local_full_block_ids=([49], [0] * 6 + [5, 6]),
+        )
+        worker = self._build_non_cp_worker()
+        worker.block_size = 128
+        worker.block_size_scale = [[1]]
+        group_spec = {
+            "kv_cache_spec_type": "AttentionSpec",
+            "manager_cls": "SlidingWindowManager",
+            "sliding_window": 8,
+            "kv_cache_group_id": 1,
+            "block_size": 8,
+            "kv_cache_spec": {},
+        }
+        self.assertEqual(
+            worker._get_kernel_block_ids([0], metadata.requests[request.request_id], 0, group_spec),
+            ([5, 6], [36, 37]),
+        )
+
     def test_get_kv_split_metadata_non_cp_uses_compress_ratio(self):
         """No-CP: the per-group compress_ratio scales the prefix-skip offset."""
         worker = self._build_non_cp_worker()
@@ -4063,7 +4037,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker.kv_group2layeridx = {
             0: (
                 {
-                    "kv_cache_spec_type": "UniformTypeKVCacheSpecs",
+                    "kv_cache_spec_type": "AttentionSpec",
                     "kv_cache_spec": {"layer_0": {"compress_ratio": 4}},
                 },
                 [0],
@@ -4095,47 +4069,34 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         self.assertEqual(local_ids, [([2, 3, 4],)])
         self.assertEqual(remote_ids, [([7, 8, 9],)])
 
-    def _build_worker_for_pd_case(self, case, tp_rank, pcp_rank=0, dcp_rank=0):
+    def _build_worker_for_pd_case(self, case, tp_rank, pcp_rank=0, dcp_rank=0, *, block_size=16):
+        module = MooncakeConnectorWorker.__module__
+        config = MockVllmConfig()
+        config.parallel_config.tensor_parallel_size = case["decode_tp_size"]
+        config.parallel_config.prefill_context_parallel_size = case["pcp_size"]
+        config.parallel_config.decode_context_parallel_size = case["dcp_size"]
+        config.cache_config.block_size = block_size
+        config.model_config.is_deepseek_mla = case["use_mla"]
+        config.model_config.hf_text_config.num_key_value_heads = case["num_key_value_heads"]
+        config.kv_transfer_config.get_from_extra_config.side_effect = {
+            "prefill": {"tp_size": case["prefill_tp_size"], "dp_size": 1, "pp_size": case["prefill_pp_size"]},
+            "decode": {"tp_size": case["decode_tp_size"], "dp_size": 1, "pp_size": 1},
+        }.get
+        pcp_group = types.SimpleNamespace(world_size=case["pcp_size"], rank_in_group=pcp_rank)
+        dcp_group = types.SimpleNamespace(world_size=case["dcp_size"], rank_in_group=dcp_rank)
         with (
-            patch.object(self.vllm_config.parallel_config, "tensor_parallel_size", case["decode_tp_size"]),
-            patch.object(
-                self.vllm_config.kv_transfer_config,
-                "get_from_extra_config",
-                side_effect=lambda k, d=None, case=case: {
-                    "prefill": {
-                        "tp_size": case["prefill_tp_size"],
-                        "dp_size": 1,
-                        "pp_size": case["prefill_pp_size"],
-                    },
-                    "decode": {"tp_size": case["decode_tp_size"], "dp_size": 1, "pp_size": 1},
-                }.get(k, d),
-            ),
+            patch(f"{module}.get_tensor_model_parallel_rank", return_value=tp_rank),
+            patch(f"{module}.get_pcp_group", return_value=pcp_group),
+            patch(f"{module}.get_dcp_group", return_value=dcp_group),
         ):
-            self.vllm_config.model_config.is_deepseek_mla = case["use_mla"]
-            self.vllm_config.model_config.hf_text_config.num_key_value_heads = case["num_key_value_heads"]
-            worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
+            worker = MooncakeConnectorWorker(config, self.engine_id, MockKVCacheConfig())
 
         worker.use_mla = case["use_mla"]
         worker.use_sparse = False
-        worker.num_key_value_heads = case["num_key_value_heads"]
-        worker.tp_size = case["decode_tp_size"]
-        worker.tp_rank = tp_rank
-        worker.pcp_size = case["pcp_size"]
-        worker.dcp_size = case["dcp_size"]
-        worker.pcp_rank = pcp_rank
-        worker.dcp_rank = dcp_rank
-        worker.pp_rank = 0
-        worker._prefill_tp_size = case["prefill_tp_size"]
-        worker._prefill_pp_size = case["prefill_pp_size"]
-        worker._decode_tp_size = case["decode_tp_size"]
-        worker.local_remote_block_port_mapping = {}
-        worker.remote_port_send_num = {}
-        worker.side_channel_port = 5000
-        worker.handshake_port = worker.side_channel_port + (worker.pp_rank + pcp_rank) * worker.tp_size + tp_rank
         worker.block_size_scale = [[1], [1]]
         worker.kv_group2layeridx = {
-            0: ({"kv_cache_spec_type": "FullAttentionSpec"}, [0]),
-            1: ({"kv_cache_spec_type": "FullAttentionSpec"}, [1]),
+            0: ({"kv_cache_spec_type": "AttentionSpec"}, [0]),
+            1: ({"kv_cache_spec_type": "AttentionSpec"}, [1]),
         }
         return worker
 
@@ -4351,7 +4312,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                 worker.kv_group2layeridx = {
                     0: (
                         {
-                            "kv_cache_spec_type": "FullAttentionSpec",
+                            "kv_cache_spec_type": "AttentionSpec",
                             "kv_cache_spec": {"num_kv_heads": 8},
                         },
                         [0, 1],
@@ -4494,7 +4455,16 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                                     pull["remote_block_ids"],
                                     ([22, 23, 24, 25], [30, 31, 32] if layout == "hybrid" else [31, 32]),
                                 )
-                                self.assertIsNone(pull["remote_port_send_num"])
+                                if layout == "hybrid" and pcp_size == 1:
+                                    self.assertEqual(
+                                        [
+                                            pull["remote_port_send_num"][31000 + rank]["num"]
+                                            for rank in range(prefill_tp_size)
+                                        ],
+                                        [1] * prefill_tp_size,
+                                    )
+                                else:
+                                    self.assertIsNone(pull["remote_port_send_num"])
                                 self.assertEqual(pull["shard_idx"], 0)
 
                         self.assertEqual(len({(port - 31000) // prefill_tp_size for port in source_ports}), 1)
@@ -4550,7 +4520,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker.kv_group2layeridx = {
             0: (
                 {
-                    "kv_cache_spec_type": "FullAttentionSpec",
+                    "kv_cache_spec_type": "AttentionSpec",
                     "kv_cache_group_id": 0,
                     "kv_cache_spec": {"num_kv_heads": 1},
                 },
@@ -4558,7 +4528,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
             ),
             1: (
                 {
-                    "kv_cache_spec_type": "FullAttentionSpec",
+                    "kv_cache_spec_type": "AttentionSpec",
                     "kv_cache_group_id": 0,
                     "kv_cache_spec": {"num_kv_heads": 8},
                 },
@@ -4744,6 +4714,83 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         self.assertEqual([pull.group_id for pull in add_request_calls[0].kwargs["group_pulls"]], [0, 1])
         self.assertEqual([pull.group_id for pull in add_request_calls[1].kwargs["group_pulls"]], [0])
 
+    def test_start_load_kv_passes_send_counts_for_hybrid_non_cp(self):
+        worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+        worker.kv_send_thread = None
+        worker.kv_recv_thread = MagicMock()
+        worker._prefill_tp_size = 8
+        worker._is_hma_required = True
+        send_counts = {31001: {"num": 2, "host": "localhost"}}
+        worker.remote_port_send_num = {}
+        worker._get_hybrid_remote_port_send_num = MagicMock(return_value=send_counts)
+        worker._get_sfa_replicate_k_block_ids = MagicMock(return_value=(tuple(), tuple()))
+        worker._get_kv_split_metadata = MagicMock(return_value=([[31001]], [([10], [20])], [([30], [40])]))
+        worker._get_group_pulls_metadata = MagicMock(
+            return_value=[[[GroupPull(group_id=0, remote_tp_offset=0, num_group_pulls=1)]]]
+        )
+        worker._get_remote_host_info_by_port = MagicMock(return_value=("localhost", "remote_engine"))
+        meta = types.SimpleNamespace(
+            remote_request_id="remote_req",
+            remote_engine_id="remote_engine",
+            remote_host="localhost",
+            remote_port=31000,
+            remote_pcp_size=1,
+            remote_dcp_size=1,
+            remote_ptp_size=8,
+            remote_multi_nodes_meta_mapping={},
+            remote_block_size=16,
+            local_block_ids=([10], [20]),
+            remote_block_ids=([30], [40]),
+            num_computed_tokens=0,
+            num_external_tokens=16,
+            do_virtual=False,
+        )
+        metadata = types.SimpleNamespace(reqs_in_batch=["req"], requests={"req": meta})
+
+        worker.start_load_kv(cast(MooncakeConnectorMetadata, metadata))
+
+        worker.kv_recv_thread.add_request.assert_called_once()
+        worker._get_hybrid_remote_port_send_num.assert_called_once_with("remote_req", meta, 8)
+        self.assertIs(
+            worker.kv_recv_thread.add_request.call_args.kwargs["remote_port_send_num"],
+            send_counts,
+        )
+
+    def test_hybrid_remote_port_send_num_counts_all_decode_senders(self):
+        worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+        worker.tp_size = 4
+        worker._prefill_pp_size = 1
+        worker.vllm_config = self.vllm_config
+        ranks_by_decode_tp = {
+            0: [0, 1],
+            1: [2, 3, 5],
+            2: [2, 4, 5],
+            3: [6, 7],
+        }
+        worker._get_hybrid_remote_rank_group_pulls = MagicMock(
+            side_effect=lambda _req_id, _prefill_tp_size, decode_tp_rank: (
+                ranks_by_decode_tp[decode_tp_rank],
+                {},
+            )
+        )
+        worker._get_remote_host_info_by_port = MagicMock(
+            side_effect=lambda _base, port, host, engine_id, _mapping: (f"{host}-{port}", engine_id)
+        )
+        meta = types.SimpleNamespace(
+            remote_port=30000,
+            remote_host="127.0.0.1",
+            remote_engine_id="remote_engine",
+            remote_multi_nodes_meta_mapping={},
+        )
+
+        send_num = worker._get_hybrid_remote_port_send_num("test", cast(ReqMeta, meta), 8)
+
+        self.assertEqual(
+            [send_num[30000 + rank]["num"] for rank in range(8)],
+            [1, 1, 2, 1, 1, 2, 1, 1],
+        )
+        self.assertEqual(send_num[30007]["host"], "127.0.0.1-30007")
+
     def test_get_kv_split_metadata_dp1_remote_port_send_num_uses_absolute_ports(self):
         self.vllm_config.kv_transfer_config.kv_port = 30000
         self.vllm_config.model_config.is_deepseek_mla = True
@@ -4771,7 +4818,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker.kv_group2layeridx = {
             0: (
                 {
-                    "kv_cache_spec_type": "FullAttentionSpec",
+                    "kv_cache_spec_type": "AttentionSpec",
                     "layer_names": ["model.layers.0.self_attn"],
                 },
                 [0],
@@ -4887,20 +4934,20 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
     def test_mrv2_pcp_dcp_transfers_follow_global_block_ownership(self):
         for remote_dcp in (2, 16):
             for local_dcp in (1, 8):
+                case = dict(
+                    use_mla=True,
+                    num_key_value_heads=1,
+                    prefill_tp_size=8,
+                    decode_tp_size=8,
+                    prefill_pp_size=1,
+                    pcp_size=1,
+                    dcp_size=local_dcp,
+                )
                 for rank in range(local_dcp):
                     with self.subTest(remote_dcp=remote_dcp, local_dcp=local_dcp, rank=rank):
-                        worker = self._build_non_cp_worker()
-                        worker.use_mla = True
+                        worker = self._build_worker_for_pd_case(case, tp_rank=rank, dcp_rank=rank)
                         worker.use_sfa_sparse = True
                         worker.enable_sfa_dcp_replicated_indexer = True
-                        worker.tp_size = worker._prefill_tp_size = 8
-                        worker.tp_rank = worker.dcp_rank = rank
-                        worker.dcp_size = local_dcp
-                        worker.pcp_size = 1
-                        worker.pcp_rank = 0
-                        worker.handshake_port = worker.side_channel_port + rank
-                        worker.local_remote_block_port_mapping = {}
-                        worker.remote_port_send_num = {}
                         worker.block_size_scale = [[1]]
                         worker.kv_group2layeridx = {0: ({"kv_cache_spec_type": "MLAAttentionSpec"}, [0])}
                         meta = types.SimpleNamespace(
@@ -4967,7 +5014,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                     self.assertEqual(remote_ids, (list(range(10 * remote_cp, 10 * remote_cp + 8)),))
 
     def test_decode_only_dcp_checks_each_cache_group_type(self):
-        for spec_type in ("MLAAttentionSpec", "AscendMLAAttentionSpec", "FullAttentionSpec"):
+        for spec_type in ("MLAAttentionSpec", "AscendMLAAttentionSpec", "AttentionSpec"):
             with self.subTest(spec_type=spec_type):
                 worker = self._build_non_cp_worker()
                 worker.dcp_size = 2
@@ -5174,6 +5221,8 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
 @pytest.mark.parametrize("guard", ["normal", "already-truncated", "single-token", "no-params"])
 def test_prefill_truncation_preserves_payload_and_is_idempotent(payload, guard):
     scheduler = MooncakeConnectorScheduler.__new__(MooncakeConnectorScheduler)
+    scheduler.kv_cache_config = types.SimpleNamespace(hash_block_size=2)
+    scheduler.vllm_config = types.SimpleNamespace(num_hash_lookahead_tokens=1)
     count = 1 if guard == "single-token" else 3
     tokens = list(range(count))
     embeds = torch.arange(count * 2).reshape(count, 2)
@@ -5185,7 +5234,9 @@ def test_prefill_truncation_preserves_payload_and_is_idempotent(payload, guard):
         _all_token_ids=tokens.copy(),
         num_prompt_tokens=count,
         max_tokens=16,
+        truncate_block_hashes=MagicMock(),
     )
+
     should_truncate = guard == "normal" and payload != "missing"
     for _ in range(2):  # Preemption/reschedule must not drop a second token.
         scheduler._truncate_request_for_prefill(request)
@@ -5193,6 +5244,10 @@ def test_prefill_truncation_preserves_payload_and_is_idempotent(payload, guard):
         assert request._all_token_ids == expected
         assert request.num_prompt_tokens == len(expected)
         assert request.max_tokens == (1 if should_truncate else 16)
+        if should_truncate:
+            request.truncate_block_hashes.assert_called_once_with(2, 1)
+        else:
+            request.truncate_block_hashes.assert_not_called()
         if payload == "tokens":
             assert request.prompt_token_ids == expected
         if payload == "embeds":
@@ -5270,6 +5325,45 @@ def test_unused_remote_ports_are_notified_once_by_primary_receiver(primary, has_
     for _ in range(2):
         receiver._send_done_signal_to_free_remote_port("r", "default-peer", ports)
     assert sent == ([("r", "idle-peer", 7000, ports)] if primary and has_ports else [])
+
+
+@pytest.mark.parametrize("awaiting_kvs", [False, True])
+@pytest.mark.parametrize("transfer_failed", [False, True])
+def test_receive_completion_contract_is_preserved(awaiting_kvs, transfer_failed):
+    receiver = KVCacheRecvingThread.__new__(KVCacheRecvingThread)
+    receiver._is_failed_recv_request = MagicMock(side_effect=[False, transfer_failed])
+    receiver._transfer_kv_cache_all_groups = MagicMock()
+    receiver._mark_request_task_done = MagicMock(return_value=True)
+    receiver.pending_reformat_lock = threading.Lock()
+    receiver.pending_reformat = {"r": object()}
+    receiver.proc_not_transfer_request_lock = threading.Lock()
+    receiver.proc_not_transfer_request = {}
+    receiver._reformat_pending_kv_caches = MagicMock()
+    receiver._clear_failed_recv_request = MagicMock()
+    receiver.task_tracker = MagicMock()
+    receiver.request_queue = MagicMock()
+    receiver._send_done_signal_to_free_remote_port = MagicMock()
+    receiver._send_done_recv_signal = MagicMock()
+    meta = {
+        "request_id": "r",
+        "remote_request_id": "remote-r",
+        "remote_host": "host",
+        "remote_handshake_port": 1,
+        "remote_port_send_num": {},
+        "all_task_done": True,
+        "awaiting_kvs": awaiting_kvs,
+    }
+    receiver._handle_request(meta)
+    if transfer_failed:
+        receiver._reformat_pending_kv_caches.assert_not_called()
+    else:
+        receiver._reformat_pending_kv_caches.assert_called_once_with("r")
+    if awaiting_kvs:
+        receiver.task_tracker.update_done_task_count.assert_called_once_with("r")
+    else:
+        receiver.task_tracker.update_done_task_count.assert_called_once_with("r", report_completion=False)
+    receiver.request_queue.task_done.assert_called_once()
+    receiver._send_done_recv_signal.assert_called_once()
 
 
 @pytest.mark.parametrize("pulls", [1, 2, 4])

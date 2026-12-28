@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal
 
 import torch
+from vllm.model_executor.utils import copy_weight_
 
 
 @dataclass(frozen=True)
@@ -42,8 +43,7 @@ class WeightSwitchRepeatSpec:
 class WeightSwitchConfig:
     """Parallel domain used to reconstruct a switched full weight.
 
-    The caller chooses the domain.  DSA-CP currently supplies the TP group;
-    PCP can supply its PCP group without introducing a second switching API.
+    The caller supplies the parallel group used to switch the weights.
     """
 
     group: Any
@@ -168,7 +168,7 @@ class WeightSwitchMixin:
        that becomes sharded in each layout.
     5. Set ``supports_weight_switch = True`` only after validating every
        declared layout. Callers use this as the common opt-in gate; it carries
-       no SFA- or DSA-CP-specific meaning.
+       no attention-backend-specific meaning.
 
     ``attr_name`` must name a direct tensor attribute on the layer. The mixin
     owns only reusable local/full state and collective handles; subclasses retain
@@ -189,6 +189,10 @@ class WeightSwitchMixin:
     ) -> torch.Tensor:
         """Apply the concrete linear method."""
         raise NotImplementedError(f"{type(self).__name__} must implement apply().")
+
+    def apply_weight_shard(self, layer: torch.nn.Module, x: torch.Tensor, *, bias_rank: int) -> torch.Tensor:
+        """Compute one weight-shard contribution without ordinary bias or reduction."""
+        return self.apply(layer, x, bias=None)
 
     def _get_weight_switch_specs(
         self,
@@ -372,7 +376,7 @@ class WeightSwitchMixin:
                         f"{dim_attr}={target_shard_dim}, load_rank={load_partition.rank}, "
                         f"load_world_size={load_partition.world_size}."
                     )
-                param_data.copy_(loaded_weight)
+                copy_weight_(param_data, loaded_weight)
                 return None
 
             param.weight_loader = weight_loader
@@ -543,11 +547,19 @@ class WeightSwitchMixin:
 
     @staticmethod
     def wait_weight_all_gather(state: WeightSwitchState) -> None:
+        first_error: Exception | None = None
         try:
             for handle in state.handles:
-                handle.wait()
+                try:
+                    handle.wait()
+                except Exception as exc:
+                    # Later collectives may still own their output buffers.
+                    if first_error is None:
+                        first_error = exc
         finally:
             state.handles.clear()
+        if first_error is not None:
+            raise first_error
 
     def switch_weight(
         self,
